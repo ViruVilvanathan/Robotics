@@ -27,6 +27,11 @@ A Penn team project combining visual tracking, appearance verification, recovery
 
 [![Recorded hand-pose training curve](Machine-Learning/hand-pose-estimation/assets/training-curve.svg)](Machine-Learning/hand-pose-estimation/)
 
+| [Image morphing](Computer-Vision/image-morphing/) | [Poisson image editing](Computer-Vision/poisson-editing/) |
+| --- | --- |
+| [![Recorded image morph](Computer-Vision/image-morphing/assets/output.gif)](Computer-Vision/image-morphing/) | [![Seamless cloning result](Computer-Vision/poisson-editing/assets/cloned.png)](Computer-Vision/poisson-editing/) |
+| Triangulation and piecewise affine warping | Gradient-domain reconstruction and sparse linear systems |
+
 ## Engineering background
 
 [Commercial autonomy and research](case-studies/engineering-background.md) — production autonomous vehicle integration, safety verification, feedback control, electromagnetic spacecraft docking and satellite-swarm debris capture.
