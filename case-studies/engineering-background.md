@@ -26,7 +26,7 @@ This is intentionally a high-level overview; no internal documents, logs, code, 
 | Orbital debris capture | Relative motion and small-satellite swarm concepts |
 | Lunar rover and habitat systems | Mechanical design and system architecture |
 
-Publications and the published patent application are indexed through [Google Scholar](https://scholar.google.com/citations?user=vwWItKgAAAAJ&hl=en). Research findings should be attributed to the respective author teams.
+My publication record is available through [Google Scholar](https://scholar.google.com/citations?user=vwWItKgAAAAJ&hl=en). Related published patent application: WO2024182346A1. Research findings should be attributed to the respective author teams.
 
 ## Current direction
 
