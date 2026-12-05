@@ -2,6 +2,47 @@
 
 Atlas is a personal Python robotics platform exploring the connection between mission supervision, robot geometry, guidance and kinematic simulation.
 
+## Active perception — Peekabot companion
+
+The current integration branch is `integration/active-perception-stabilized`
+in both [Atlas](https://github.com/ViruVilvanathan/Robotics/tree/integration/active-perception-stabilized)
+and [Peekabot](https://github.com/XinningHe/CIS5810-Peekabot/tree/integration/active-perception-stabilized).
+Record exact paired commit SHAs for experiments.
+
+Atlas owns the estimated 3D voxel map, exact ground-clearance planning grid,
+world-frame target belief, visibility queries and arrival-time-weighted viewpoint
+ranking. Peekabot owns image acquisition, identity, enrollment, operator pose
+confirmation and the single Studio interface. No live reconstruction is needed
+for the imported-scene demo.
+
+| Active perception module | Responsibility |
+| --- | --- |
+| [geometry](src/atlas/perception/geometry.py) | Camera/world transforms and ground-plane measurement |
+| [belief](src/atlas/perception/belief.py) | Timestamped Kalman belief and covariance |
+| [grid](src/atlas/perception/grid.py) | Free, occupied and unknown voxels |
+| [planner](src/atlas/perception/planner.py) | Traversability, exact planning grid, visibility and route scoring |
+| [evidence runtime](src/atlas/perception/evidence_runtime.py) | Identity-gated evidence, short forecast and bounded search |
+
+The imported-scene demo uses estimated scale and operator-assumed stationary
+camera geometry. Peekabot opts into a 1.5 s forecast and 5 s search window.
+Routes are advisory; moving the physical camera invalidates the old pose.
+The current estimated workflow starts a fresh spatial belief after repositioning.
+No physical accuracy or autonomous navigation is certified.
+
+Install Atlas with Python 3.11 in its own environment:
+
+```sh
+cd Atlas
+python3.11 -m venv .venv
+source .venv/bin/activate
+python -m pip install -e '.[dev]' 'opencv-python==4.11.0.86'
+python -m pytest -ra
+```
+
+For the live camera workflow follow the [Peekabot README](https://github.com/XinningHe/CIS5810-Peekabot/tree/integration/active-perception-stabilized).
+The [surveyed reconstruction and localization guide](docs/ACTIVE_PERCEPTION_E2E.md)
+is an optional offline research path, not a live demo prerequisite.
+
 ## Architecture
 
 ![Atlas architecture](../portfolio-assets/atlas-architecture.svg)
@@ -72,9 +113,9 @@ python -m pytest tests
 
 Tests cover geometry, rotations, pose transforms, guidance and kinematics. No newly executed test result is claimed by this documentation update.
 
-The next engineering milestone is to connect the mission and safety supervisor to the navigation loop, then add obstacle-aware motion, localization and hardware integration. ROS 2 deployment and physical robot operation have not been demonstrated in this source snapshot.
+The separate simulator and surveyed perception utilities remain available for experimentation. ROS 2 deployment and physical robot operation have not been demonstrated.
 
-[Peekabot](../case-studies/peekabot.md) is related recovery and planning work in a separate team project, not a verified end-to-end Atlas integration.
+[Peekabot](../case-studies/peekabot.md) is a related team project with an experimental Atlas integration; physical end-to-end recovery remains unverified.
 
 [Return to portfolio](../README.md)
 

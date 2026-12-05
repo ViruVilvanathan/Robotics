@@ -10,7 +10,7 @@ Robotics graduate student at the University of Pennsylvania (GRASP), with three 
 
 [![Atlas architecture](portfolio-assets/atlas-architecture.svg)](Atlas/)
 
-A modular Python platform with mission supervision, explicit state transitions, pose transformations, go-to-goal control and planar kinematic simulation.
+A modular Python platform with mission supervision, pose transformations, navigation simulation, and experimental active-perception mapping and viewpoint planning. See the Atlas README for the paired Peekabot integration branch.
 
 ### [Peekabot — identity-aware target recovery](case-studies/peekabot.md)
 
