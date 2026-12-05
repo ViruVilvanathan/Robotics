@@ -73,8 +73,20 @@ class VoxelMap:
                 previous=idx
 
     def visible(self,a,b):
+        """Same quarter-voxel samples as ray_indices, evaluated in a bounded batch."""
+        a,b=np.asarray(a,float),np.asarray(b,float)
+        if a.shape!=(3,) or b.shape!=(3,) or not np.isfinite([a,b]).all():
+            raise ValueError("Invalid metric ray")
+        distance=float(np.linalg.norm(b-a))
+        n=max(1,int(np.ceil(distance/(self.resolution*.25))))
+        if n>20000:
+            raise ValueError("Ray exceeds bounded traversal budget")
+        samples=a+(b-a)*(np.arange(n+1,dtype=float)/n)[:,None]
+        indices=np.floor((samples-self.origin)/self.resolution)
         # Unknown or out-of-map rays do not count as useful expected visibility.
-        return all(i is not None and self.state[i]==FREE for i in self.ray_indices(a,b))
+        if (indices<0).any() or (indices>=self.state.shape).any():
+            return False
+        return bool(np.all(self.state[tuple(indices.astype(np.intp).T)]==FREE))
 
     def ground_clearance(self,height_m,radius_m,floor_z=0.,floor_margin_m=.12):
         if min(height_m,radius_m)<=0 or floor_margin_m<0 or height_m<=floor_margin_m:
