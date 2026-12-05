@@ -38,7 +38,7 @@ class VoxelMap:
         i=np.floor((a-self.origin)/self.resolution).astype(int)
         if (i<0).any() or (i>=self.state.shape).any():
             return None
-        return tuple(i)
+        return tuple(map(int, i))
 
     def center(self,idx):
         return self.origin+(np.asarray(idx)+.5)*self.resolution
