@@ -1,0 +1,136 @@
+"""Arrival-time probability-weighted visibility planner.
+
+No detection/identity probabilities have been empirically calibrated. The score
+is an interpretable proxy, not demonstrated entropy reduction. Unknown cells
+block both motion and optimistic visibility.
+"""
+from dataclasses import dataclass
+from heapq import heappop,heappush
+import math
+import numpy as np
+from .belief import Belief, ConstantVelocity
+from .grid import VoxelMap
+
+
+def paths_from(clear,start):
+    """Shortest four-connected paths; all cells must have full clearance."""
+    if (not 0<=start[0]<clear.shape[0] or not 0<=start[1]<clear.shape[1]
+            or not clear[start]):
+        return {},{}
+    dist={start:0}
+    previous={}
+    q=[(0,start)]
+    while q:
+        cost,u=heappop(q)
+        if cost!=dist[u]:
+            continue
+        for dx,dy in ((1,0),(-1,0),(0,1),(0,-1)):
+            v=(u[0]+dx,u[1]+dy)
+            if not (0<=v[0]<clear.shape[0] and 0<=v[1]<clear.shape[1] and clear[v]):
+                continue
+            if cost+1<dist.get(v,float("inf")):
+                dist[v]=cost+1
+                previous[v]=u
+                heappush(q,(cost+1,v))
+    return dist,previous
+
+
+def _path(previous,start,goal):
+    seq=[goal]
+    while seq[-1]!=start:
+        seq.append(previous[seq[-1]])
+    return seq[::-1]
+
+
+def wrap(a):
+    return (a+np.pi)%(2*np.pi)-np.pi
+
+
+@dataclass(frozen=True)
+class Candidate:
+    xy: tuple[float,float]
+    yaw_rad: float
+    path_xy: tuple[tuple[float,float],...]
+    length_m: float
+    arrival_s: float
+    visible_fraction: float
+    recovery_proxy: float
+    score: float
+
+
+def plan(voxels: VoxelMap, belief: Belief, filter_: ConstantVelocity, *,
+         robot_xy, robot_yaw, robot_radius=.22, robot_height=.45,
+         camera_height=1.15, target_height=1.2, speed=.6, turn_rate=1.5,
+         horizontal_fov_deg=75.,vertical_fov_deg=55.,range_m=7.,
+         max_arrival_s=1.5,travel_cost=.05,detect_proxy=1.,identity_proxy=1.,
+         samples=128,seed=5,candidate_stride=2,max_candidates=256):
+    if belief.map_id!=voxels.map_id:
+        raise ValueError("Belief and map mismatch")
+    values=[robot_radius,robot_height,camera_height,target_height,speed,turn_rate,
+            horizontal_fov_deg,vertical_fov_deg,range_m,max_arrival_s,travel_cost,
+            detect_proxy,identity_proxy,robot_yaw,*robot_xy]
+    if (not np.isfinite(values).all() or min(values[:6])<=0 or
+            not 0<horizontal_fov_deg<180 or not 0<vertical_fov_deg<180 or
+            min(range_m,max_arrival_s)<=0 or travel_cost<0 or
+            not 0<=detect_proxy<=1 or not 0<=identity_proxy<=1 or
+            not 8<=samples<=4096 or candidate_stride<1 or max_candidates<1):
+        raise ValueError("Invalid planning settings")
+    clear=voxels.ground_clearance(robot_height,robot_radius)
+    start3=voxels.index([*robot_xy,.2])
+    if start3 is None:
+        return []
+    start=start3[:2]
+    dist,prev=paths_from(clear,start)
+    if not dist:
+        return []
+    rng=np.random.default_rng(seed)
+    standard=rng.normal(size=(samples,2))
+    results=[]
+    def xy(cell):
+        return tuple(voxels.center((*cell,0))[:2])
+    # Deterministic ordering, cap computational cost.
+    cells=[c for c in sorted(dist,key=lambda c:(dist[c],c))
+           if c==start or (c[0]%candidate_stride==0 and c[1]%candidate_stride==0)]
+    for cell in cells[:max_candidates]:
+        cells_path=_path(prev,start,cell)
+        route=[tuple(robot_xy)]
+        for c in cells_path:
+            point=xy(c)
+            if np.linalg.norm(np.subtract(point,route[-1]))>1e-9:
+                route.append(point)
+        length=0.;turns=0.;heading=robot_yaw
+        for a,b in zip(route,route[1:]):
+            delta=np.subtract(b,a)
+            yaw=float(np.arctan2(delta[1],delta[0]))
+            turns+=abs(wrap(yaw-heading))
+            length+=float(np.linalg.norm(delta))
+            heading=yaw
+        transit=length/speed+turns/turn_rate
+        # Compare fixed candidate yaws; arrival includes final turning time.
+        for yaw in np.linspace(-np.pi,np.pi,8,endpoint=False):
+            arrival=transit+abs(wrap(yaw-heading))/turn_rate
+            if arrival>max_arrival_s:
+                continue
+            at=filter_.predict(belief,belief.time_ns+int(arrival*1e9))
+            eig,vec=np.linalg.eigh(at.P[:2,:2])
+            points=at.mean[:2]+standard@(vec@np.diag(np.sqrt(np.maximum(eig,0)))).T
+            pos=xy(cell)
+            camera=np.array([*pos,camera_height])
+            # At the current cell with an off-center robot, use actual position
+            # only after the route reaches the cell center.
+            count=0
+            for target in points:
+                delta=target-camera[:2]
+                horizontal=float(np.linalg.norm(delta))
+                dz=target_height-camera_height
+                if (horizontal<=1e-6 or np.hypot(horizontal,dz)>range_m or
+                    abs(wrap(np.arctan2(delta[1],delta[0])-yaw))>np.deg2rad(horizontal_fov_deg/2)
+                    or abs(np.arctan2(dz,horizontal))>np.deg2rad(vertical_fov_deg/2)):
+                    continue
+                if voxels.visible(camera,[*target,target_height]):
+                    count+=1
+            visibility=count/samples
+            recovery=visibility*detect_proxy*identity_proxy
+            results.append(Candidate(pos,float(yaw),tuple(route),length,arrival,
+                                      visibility,recovery,recovery-travel_cost*arrival))
+    return sorted(results,key=lambda c:(-c.score,c.arrival_s,c.xy,c.yaw_rad))
