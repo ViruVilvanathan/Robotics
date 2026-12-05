@@ -52,13 +52,13 @@ def planning_grid(voxels, *, max_cells=250_000):
                 rows=["".join(map(str,row)) for row in cells])
 
 
-def occluding_voxel(voxels, camera_xyz, target_xy):
+def occluding_voxel(voxels, camera_xyz, target_xy, *, target_height_m=TARGET_HEIGHT_M):
     """First *known occupied* voxel on the hypothesized camera-to-target ray.
 
     If unknown space occurs first, do not attribute the disappearance to a
     specific obstacle. This is a map-conditioned hypothesis, not proof.
     """
-    for idx in voxels.ray_indices(camera_xyz, [*target_xy, TARGET_HEIGHT_M]):
+    for idx in voxels.ray_indices(camera_xyz, [*target_xy, target_height_m]):
         if idx is None or voxels.state[idx] == 0:
             return None
         if voxels.state[idx] == 2:

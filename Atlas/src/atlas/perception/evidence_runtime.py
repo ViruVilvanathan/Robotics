@@ -227,6 +227,8 @@ class EvidenceSession:
             out["debug"] = dict(search_initialized=self.demo_search is not None,
                 capture_age_ms=(age_now-stamp)/1e6, calibration_id=self.camera["calibration_id"],
                 stationary=p["stationary"], frame_observation=obs,
+                pose_error=(p.get("pose_diagnostics") or {}).get("error"),
+                pose_inference=(p.get("pose_diagnostics") or {}),
                 robot_xy=list(self.robot_xy) if self.robot_xy is not None else None,
                 robot_yaw=float(self.robot_yaw),filter_q=self.filter.q,
                 before_prediction_ms=(time.perf_counter_ns()-started_ns)/1e6)

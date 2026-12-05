@@ -84,6 +84,7 @@ class DemoSearch:
         self.pose_key = None
         self.routes = []
         self.camera_xyz = np.asarray(camera["T_WC"], float)[:3,3]
+        self.visibility_height = .815*float(camera["target_height_m"]) if "target_height_m" in camera else 1.2
         forward = np.asarray(camera["T_WC"], float)[:3,2]
         self.pitch = float(np.arctan2(forward[2], np.linalg.norm(forward[:2])))
         self.hfov = np.deg2rad(float(camera["horizontal_fov_deg"]))/2
@@ -220,7 +221,7 @@ class DemoSearch:
         camera = np.r_[position,self.camera_xyz[2]]
         delta = targets-camera[:2]
         horizontal = np.linalg.norm(delta,axis=1)
-        dz = 1.2-camera[2]
+        dz = self.visibility_height-camera[2]
         angles = np.arctan2(delta[:,1],delta[:,0])
         in_range = (horizontal>1e-6)&(np.hypot(horizontal,dz)<=7.)
         in_horizontal = np.abs(wrap(angles-yaw))<=self.hfov
@@ -232,7 +233,7 @@ class DemoSearch:
             outside_vertical_fov=int((in_range&in_horizontal&~in_vertical).sum()))
         # Vectorized ray sampling, identical quarter-voxel policy to VoxelMap.visible.
         for i in np.flatnonzero(eligible):
-            target=np.r_[targets[i],1.2]
+            target=np.r_[targets[i],self.visibility_height]
             n=max(1,int(np.ceil(np.linalg.norm(target-camera)/(self.r*.25))))
             if n>20000:
                 raise ValueError("Ray exceeds bounded traversal budget")
@@ -255,6 +256,7 @@ class DemoSearch:
             anchor=dict(self.anchor_diagnostics),current_sample_xy=initial.tolist(),
             sample_count=SAMPLES, target_speed_bound_m_s=TARGET_SPEED_M_S,
             camera_xy=self.camera_xyz[:2].tolist(),walking_start_xy=list(robot_xy),
+            visibility_height_m=self.visibility_height,
             evaluated=[], rejected_arrival=0, rejected_no_samples=0, forecast_samples={})
         if len(initial)==0 or not routes:
             return [], None, "No supported target region or reachable camera pose"
@@ -262,7 +264,7 @@ class DemoSearch:
         hits = Counter()
         hit_data = {}
         for target in initial:
-            hit = occluding_voxel(self.voxels,self.camera_xyz,target)
+            hit = occluding_voxel(self.voxels,self.camera_xyz,target,target_height_m=self.visibility_height)
             if hit:
                 key=tuple(hit["index"])
                 hits[key]+=1
