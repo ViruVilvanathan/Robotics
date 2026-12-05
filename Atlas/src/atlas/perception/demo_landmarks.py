@@ -200,7 +200,7 @@ def choose_measurement(loc, obs, camera, uid, now_ns, max_age_s, voxels):
     if m is not None:
         return m,measurement,diag
     m,measurement,box_diag=_full_box_measurement(loc,obs,camera,uid,now_ns,max_age_s,voxels)
-    if m is not None:
+    if m is not None or "target_width_m" not in camera:
         return m,measurement,diag+box_diag
     m,measurement,width_diag=_width_measurement(loc,obs,camera,uid,now_ns,max_age_s,voxels)
     return m,measurement,diag+box_diag+width_diag
