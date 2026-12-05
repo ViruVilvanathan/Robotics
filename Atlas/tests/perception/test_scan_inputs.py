@@ -50,3 +50,25 @@ def test_reconstruction_rejects_rgb_from_another_view():
     np.testing.assert_array_equal(verify_reconstructed_rgb(upstream_rgb, first, 0), first)
     with pytest.raises(RuntimeError, match="view 1 RGB differs"):
         verify_reconstructed_rgb(upstream_rgb, second, 1)
+
+
+def test_view_budget_keeps_order_and_endpoints():
+    from atlas.perception.view_budget import select_view_indices
+    for count in range(3,25):
+        assert select_view_indices(count)==list(range(count))
+        for budget in range(3,25):
+            indices=select_view_indices(count,budget)
+            assert len(indices)==min(count,budget)
+            assert indices==sorted(set(indices))
+            assert indices[0]==0 and indices[-1]==count-1
+            gaps=[b-a for a,b in zip(indices,indices[1:])]
+            assert max(gaps)-min(gaps)<=1
+    assert select_view_indices(12,6)==[0,2,4,7,9,11]
+    assert select_view_indices(12,4)==[0,4,7,11]
+
+
+@pytest.mark.parametrize("count,budget",[(2,None),(25,None),(12,2),(12,25),(12,6.0),(12,True)])
+def test_invalid_view_budget(count,budget):
+    from atlas.perception.view_budget import select_view_indices
+    with pytest.raises(ValueError):
+        select_view_indices(count,budget)

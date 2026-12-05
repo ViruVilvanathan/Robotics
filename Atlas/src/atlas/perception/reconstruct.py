@@ -13,6 +13,7 @@ import uuid
 import numpy as np
 from .capture import sha256
 from .scene import SceneBundle, align, export_ply
+from .view_budget import select_view_indices
 
 
 def resolve_device(requested):
@@ -84,11 +85,12 @@ def verify_reconstructed_rgb(colors, expected, view_index):
 
 
 class MapAnythingBackend:
-    def __init__(self, model_dir, source, revision, device):
+    def __init__(self, model_dir, source, revision, device, max_views=None):
         self.model_dir=Path(model_dir).expanduser().resolve()
         self.source=Path(source).expanduser().resolve()
         self.revision=revision
         self.device=resolve_device(device)
+        self.max_views=max_views
 
     def reconstruct(self, scan_directory):
         # Strict mode: do not silently download missing weights or fall back.
@@ -113,9 +115,12 @@ class MapAnythingBackend:
         print(f"Verifying {len(files)} local checkpoint files", flush=True)
         hashes={str(p.relative_to(self.model_dir)):sha256(p) for p in files}
         manifest, views = load_scan_inputs(scan_directory)
-        rows=manifest["keyframes"]
+        source_count=len(views)
+        indices=select_view_indices(source_count,self.max_views)
+        rows=[manifest["keyframes"][i] for i in indices]
+        views=[views[i] for i in indices]
         c=manifest["calibration"]
-        print(f"Preparing {len(views)} scan keyframes", flush=True)
+        print(f"Preparing {len(views)} of {source_count} scan keyframes: {indices}", flush=True)
         processed=preprocess_inputs(views)
         print(f"Loading MapAnything on {self.device}", flush=True)
         model=MapAnything.from_pretrained(str(self.model_dir),local_files_only=True).to(self.device).eval()
@@ -135,11 +140,20 @@ class MapAnythingBackend:
                         view[key] = view[key].to(self.device, non_blocking=False)
         print(f"Reconstructing {len(views)} views on {self.device}", flush=True)
         start=time.perf_counter()
-        with torch.inference_mode():
-            predictions=model.infer(processed,memory_efficient_inference=True,
-                                    minibatch_size=1,use_amp=False,
-                                    apply_mask=True,mask_edges=True,
-                                    apply_confidence_mask=False)
+        try:
+            with torch.inference_mode():
+                predictions=model.infer(processed,memory_efficient_inference=True,
+                                        minibatch_size=1,use_amp=False,
+                                        apply_mask=True,mask_edges=True,
+                                        apply_confidence_mask=False)
+        except RuntimeError as exc:
+            if self.device=="mps" and "out of memory" in str(exc).lower():
+                raise RuntimeError(
+                    f"MPS memory exhausted with {len(views)} views. "
+                    "Retry with a smaller reconstruction view limit (6, 4 or 3); "
+                    "the saved scan is unchanged. Do not disable the memory watermark."
+                ) from exc
+            raise
         if self.device=="mps":
             torch.mps.synchronize()
         elif self.device=="cuda":
@@ -172,6 +186,8 @@ class MapAnythingBackend:
                   requested_device=self.device,parameter_devices=params,
                   output_tensor_devices=output_devices,inference_seconds=elapsed,
                   precision="AMP disabled",keyframes=rows,calibration=c,
+                  source_view_count=source_count,selected_view_indices=indices,
+                  reconstruction_view_limit=self.max_views,
                   input_rgb_verified=True,
                   camera_source=manifest.get("camera_source", c),
                   intrinsics_input="image_only" if c is None else "measured_calibration",
@@ -188,6 +204,7 @@ def main():
     r.add_argument("--scan",required=True);r.add_argument("--source",required=True)
     r.add_argument("--revision",required=True);r.add_argument("--model-dir",required=True)
     r.add_argument("--device",choices=["auto","mps","cpu","cuda"],default="auto")
+    r.add_argument("--max-views",type=int,choices=range(3,25),help="Limit inference views; keep all saved scan frames")
     r.add_argument("--output",required=True)
     a=sub.add_parser("align")
     a.add_argument("--input",required=True);a.add_argument("--anchors",required=True)
@@ -199,7 +216,7 @@ def main():
     v.add_argument("--stride",type=int,default=4)
     args=p.parse_args()
     if args.command=="mapanything":
-        bundle=MapAnythingBackend(args.model_dir,args.source,args.revision,args.device).reconstruct(Path(args.scan))
+        bundle=MapAnythingBackend(args.model_dir,args.source,args.revision,args.device,args.max_views).reconstruct(Path(args.scan))
         print("Saving reconstruction", flush=True)
         bundle.save(args.output)
         print(json.dumps(bundle.meta,indent=2))
