@@ -17,17 +17,24 @@ from .planner import plan
 
 class EvidenceSession:
     def __init__(self, scene, voxels, camera, *, mode="replay", max_age_s=1.,
-                 max_gap_s=1.5, robot_xy=None, robot_yaw=0.):
+                 max_gap_s=1.5, robot_xy=None, robot_yaw=0.,
+                 prediction_horizon_s=None):
         scene.require_metric()
         if (scene.meta["map_id"] != voxels.map_id or
                 camera["map_id"] != voxels.map_id):
             raise ValueError("Camera, scene and voxel map must agree")
         if camera.get("pose_kind") != "surveyed_stationary_physical":
             raise ValueError("Explicit surveyed physical camera pose required")
-        if mode not in ("live", "replay") or min(max_age_s, max_gap_s)<=0:
+        if prediction_horizon_s is None:
+            prediction_horizon_s = min(1.5, max_gap_s)
+        if (mode not in ("live", "replay") or
+                not np.isfinite([max_age_s, max_gap_s, prediction_horizon_s]).all() or
+                min(max_age_s, max_gap_s, prediction_horizon_s) <= 0 or
+                prediction_horizon_s > max_gap_s):
             raise ValueError("Invalid runtime policy")
         self.camera, self.voxels, self.mode = camera, voxels, mode
         self.max_age_s, self.max_gap_s = max_age_s, max_gap_s
+        self.prediction_horizon_s = prediction_horizon_s
         self.robot_xy, self.robot_yaw = robot_xy, robot_yaw
         self.filter = ConstantVelocity()
         self.belief = None
@@ -95,6 +102,7 @@ class EvidenceSession:
             gap_s = (stamp - self.belief.last_observation_ns) / 1e9
             if self.belief.target_uid != uid or gap_s > self.max_gap_s:
                 self.belief = None
+                self.last_plan_ns = None
         if p["stationary"]:
             self.pose_started = True
         elif self.pose_started:
@@ -155,24 +163,33 @@ class EvidenceSession:
         out.update(status=b.status,belief=dict(mean=b.mean.tolist(),P=b.P.tolist(),
                    gap_s=b.gap_s,observations=b.observation_count,
                    ellipse95_m=radii.tolist(),angle_rad=angle))
-        if b.status == "PREDICTED":
-            remaining_ns = max(0, b.last_observation_ns + int(self.max_gap_s * 1e9) - stamp)
+        deadline_ns = b.last_observation_ns + int(self.max_gap_s * 1e9)
+        out["search_deadline_ns"] = deadline_ns
+        if b.status == "OBSERVED":
+            self.last_plan_ns = None
+        elif b.gap_s <= self.prediction_horizon_s:
+            remaining_ns = max(0, b.last_observation_ns + int(self.prediction_horizon_s * 1e9) - stamp)
             out["predicted_trajectory"] = [
                 dict(time_ns=forecast.time_ns, xy=forecast.mean[:2].tolist())
                 for forecast in (self.filter.predict(b, stamp + remaining_ns * step // 4)
                                  for step in range(5))
             ]
+        if b.status == "PREDICTED":
+            out["prediction_phase"] = ("short_term" if b.gap_s <= self.prediction_horizon_s
+                                       else "search_only")
         if (self.robot_xy is not None and b.status=="PREDICTED" and
                 (self.last_plan_ns is None or stamp-self.last_plan_ns>=500_000_000)):
             self.last_plan_ns = stamp
             # Simulated pose only. Bound workload and remaining prediction horizon.
-            remaining=self.max_gap_s-b.gap_s
+            remaining=(deadline_ns-age_now)/1e9
             if remaining>0:
                 from dataclasses import asdict
-                candidates=plan(self.voxels,b,self.filter,robot_xy=self.robot_xy,
+                # Arrival predictions include elapsed capture/processing delay.
+                planning_belief = self.filter.predict(b, age_now)
+                candidates=plan(self.voxels,planning_belief,self.filter,robot_xy=self.robot_xy,
                     robot_yaw=self.robot_yaw,max_arrival_s=remaining,
                     max_candidates=32,samples=32)
-                out["candidates"]=[asdict(c) for c in candidates[:8]]
+                out["candidates"]=[asdict(c) for c in candidates if c.score > 0][:8]
                 out["plan_execution"]="simulation_only"
                 out["plan_time_ns"] = stamp
         return out
