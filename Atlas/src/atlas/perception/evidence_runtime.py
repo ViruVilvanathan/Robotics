@@ -157,7 +157,7 @@ class EvidenceSession:
                 from .demo_landmarks import choose_measurement
                 loc=LocalizedCamera(ref,self.camera["K"],self.camera["T_WC"],self.camera["pose_cov"],True)
                 m,measurement,landmark_diagnostics=choose_measurement(loc,obs,self.camera,uid,age_now,self.max_age_s,self.voxels)
-                reason="no_usable_full_body_box"
+                reason="no_usable_height_landmark"
                 if m is not None:
                     idx=self.voxels.index([*m.xy,.20])
                     measurement["map_index"]=[int(v) for v in idx]
@@ -267,6 +267,7 @@ class EvidenceSession:
                 except ValueError:
                     out["occluder"] = None
         if (self.robot_xy is not None and b.status=="PREDICTED" and
+                (not self.estimated_demo or b.gap_s>=.35) and
                 (self.last_plan_ns is None or stamp-self.last_plan_ns>=500_000_000)):
             self.last_plan_ns = stamp
             # Simulated pose only. Bound workload and remaining prediction horizon.
