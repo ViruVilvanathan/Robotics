@@ -165,7 +165,7 @@ class DemoSearch:
         self.route_diagnostics = dict(camera_xy=list(robot_xy),yaw_rad=float(yaw),
             speed_m_s=SPEED_M_S,turn_rad_s=TURN_RAD_S,arrival_budget_s=ARRIVAL_BUDGET_S,
             shared_clear_cells=int(self.clear.sum()))
-        self.routes=[(np.asarray(self.camera_xyz[:2],float),0.,0.,float(yaw))]
+        self.routes=[(np.asarray([self.camera_xyz[:2]],float),0.,0.,float(yaw))]
         start3 = self.voxels.index([*robot_xy,.2])
         if start3 is None:
             self.route_diagnostics["reason"]="walking start outside map"
