@@ -72,3 +72,28 @@ def test_new_pose_keeps_same_live_posterior_until_prediction_horizon():
 
     with pytest.raises(ValueError, match="live map, camera and calibration"):
         runtime("live").restore_checkpoint(dict(saved, source_id="another webcam run"))
+
+
+def test_extended_search_is_distinct_from_short_forecast(monkeypatch):
+    pytest.importorskip("cv2")
+    s = runtime("live")
+    s.max_gap_s = 5.
+    s.robot_xy = [0., 0.]
+    calls = []
+    def fake_plan(voxels, belief, filter_, **kwargs):
+        calls.append((belief.time_ns, kwargs["max_arrival_s"]))
+        return []
+    monkeypatch.setattr("atlas.perception.evidence_runtime.plan", fake_plan)
+    obs = dict(identity_accepted=True, feet_proxy_enabled=True,
+               footpoint_kind="bbox_bottom_proxy", uv=[320, 240])
+    s.consume(event(1, 1_000_000_000, obs), now_ns=1_000_000_000)
+    later = s.consume(event(2, 3_000_000_000), now_ns=3_200_000_000)
+    assert later["status"] == "PREDICTED"
+    assert later["prediction_phase"] == "search_only"
+    assert "predicted_trajectory" not in later
+    assert later["belief"]["observations"] == 1
+    assert later["search_deadline_ns"] == 6_000_000_000
+    assert calls == [(3_200_000_000, pytest.approx(2.8))]
+    expired = s.consume(event(3, 6_100_000_000), now_ns=6_100_000_000)
+    assert expired["status"] == "UNKNOWN"
+    assert expired["candidates"] == []
