@@ -164,14 +164,17 @@ class DemoSearch:
         self.route_diagnostics = dict(camera_xy=list(robot_xy),yaw_rad=float(yaw),
             speed_m_s=SPEED_M_S,turn_rad_s=TURN_RAD_S,arrival_budget_s=ARRIVAL_BUDGET_S,
             shared_clear_cells=int(self.clear.sum()))
+        self.routes=[(np.asarray(self.camera_xyz[:2],float),0.,0.,float(yaw))]
         start3 = self.voxels.index([*robot_xy,.2])
         if start3 is None:
-            return []
+            self.route_diagnostics["reason"]="walking start outside map"
+            return self.routes
         start = start3[:2]
         dist, prev = paths_from(self.clear,start)
         self.route_diagnostics.update(start_cell=list(start),connected_cells=len(dist))
         if not dist:
-            return []
+            self.route_diagnostics["reason"]="walking start not clear; rotation only"
+            return self.routes
         # Coarse physical spacing, not nearest N cells of a high-resolution grid.
         reachable = [c for c,d in dist.items() if c!=start and d*self.r <= SPEED_M_S*ARRIVAL_BUDGET_S]
         # Physical lattice decimation plus a near and far cell, then cap route work.
@@ -193,7 +196,7 @@ class DemoSearch:
             length, transit, heading = route_cost(route,yaw)
             if transit <= ARRIVAL_BUDGET_S:
                 routes[c] = (route,length,transit,heading)
-        self.routes = [(np.asarray([robot_xy],float),0.,0.,float(yaw))]
+        # Rotation originates at the physical camera, not the walking start.
         selected=distributed_cells(list(routes),start,self.r)
         if routes:
             near=min(routes,key=lambda c:(routes[c][1],c))
@@ -251,6 +254,7 @@ class DemoSearch:
         self.plan_diagnostics=dict(routes=dict(self.route_diagnostics),
             anchor=dict(self.anchor_diagnostics),current_sample_xy=initial.tolist(),
             sample_count=SAMPLES, target_speed_bound_m_s=TARGET_SPEED_M_S,
+            camera_xy=self.camera_xyz[:2].tolist(),walking_start_xy=list(robot_xy),
             evaluated=[], rejected_arrival=0, rejected_no_samples=0, forecast_samples={})
         if len(initial)==0 or not routes:
             return [], None, "No supported target region or reachable camera pose"
@@ -288,7 +292,7 @@ class DemoSearch:
                 bucket=int(np.ceil(arrival*2))
                 if bucket not in sample_cache:
                     targets=self._sample(anchor,filter_,now_ns+int(bucket*.5*1e9))
-                    base,base_counts=self._visibility(robot_xy,yaw,targets,diagnostics=True) if len(targets) else (np.zeros(0,bool),{})
+                    base,base_counts=self._visibility(self.camera_xyz[:2],yaw,targets,diagnostics=True) if len(targets) else (np.zeros(0,bool),{})
                     sample_cache[bucket]=(targets,base)
                     self.plan_diagnostics["forecast_samples"][str(bucket)]=dict(offset_s=bucket*.5,
                         xy=targets.tolist(),baseline_ray_counts=base_counts)
@@ -314,4 +318,4 @@ class DemoSearch:
                     candidates.append(candidate)
         candidates.sort(key=lambda c:(-c["score"],c["arrival_s"],c["length_m"]))
         self.plan_diagnostics["accepted_count"]=len(candidates)
-        return candidates[:8], blocker, "Positive visibility gain" if candidates else "No viewpoint improves estimated visibility"
+        return candidates[:8], blocker, "Positive visibility gain" if candidates else self.route_diagnostics.get("reason","No viewpoint improves estimated visibility")

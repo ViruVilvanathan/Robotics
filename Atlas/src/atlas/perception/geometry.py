@@ -108,11 +108,14 @@ def backproject_z(camera, uv, depth_z_m):
     return camera.T_WC[:3, :3] @ (depth_z_m * ray) + camera.T_WC[:3, 3]
 
 
-def _intersection(k, transform, uv, floor_z, max_range):
+def _intersection(k, transform, uv, floor_z, max_range, *, allow_upward=False):
     ray = transform[:3, :3] @ np.linalg.solve(k, [uv[0], uv[1], 1.0])
     ray /= np.linalg.norm(ray)
     center = transform[:3, 3]
-    if ray[2] >= -0.05:
+    if allow_upward:
+        if abs(ray[2]) < .10:
+            raise ValueError("Landmark ray nearly parallel to height plane")
+    elif ray[2] >= -0.05:
         raise ValueError("Ray parallel to floor or above horizon")
     distance = (floor_z - center[2]) / ray[2]
     if not 0 < distance <= max_range:
@@ -120,18 +123,52 @@ def _intersection(k, transform, uv, floor_z, max_range):
     return (center + distance * ray)[:2]
 
 
+@dataclass(frozen=True)
+class HeightLandmark:
+    ref: FrameRef
+    target_uid: str
+    uv: np.ndarray
+    pixel_cov: np.ndarray
+    identity_accepted: bool
+
+    def __post_init__(self):
+        if not self.target_uid:
+            raise ValueError("Target UID required")
+        object.__setattr__(self,"uv",_array(self.uv,(2,),"uv"))
+        object.__setattr__(self,"pixel_cov",covariance(self.pixel_cov,2,"pixel_cov"))
+
+
+def height_measurement(camera, obs, *, height_m, height_sigma_m, now_ns,
+                       max_age_s, max_range_m=7., model_sigma_m=.35):
+    if not isinstance(obs,HeightLandmark) or not np.isfinite(height_m) or height_m<0:
+        raise ValueError("Invalid height landmark")
+    return _plane_measurement(camera,obs,now_ns=now_ns,max_age_s=max_age_s,
+        floor_z_m=height_m,floor_sigma_m=height_sigma_m,max_range_m=max_range_m,
+        model_sigma_m=model_sigma_m,allow_upward=True)
+
+
 def ground_measurement(camera: LocalizedCamera, obs: Footpoint, *,
                        now_ns: int, max_age_s: float, floor_z_m=0.0,
                        floor_sigma_m=0.03, max_range_m=15.0,
                        model_sigma_m=0.05) -> GroundMeasurement:
+    if not isinstance(obs,Footpoint) or not obs.feet_visible:
+        raise ValueError("Missing fresh identity-approved localized footpoint")
+    return _plane_measurement(camera,obs,now_ns=now_ns,max_age_s=max_age_s,
+        floor_z_m=floor_z_m,floor_sigma_m=floor_sigma_m,max_range_m=max_range_m,
+        model_sigma_m=model_sigma_m)
+
+
+def _plane_measurement(camera, obs, *,
+                       now_ns: int, max_age_s: float, floor_z_m=0.0,
+                       floor_sigma_m=0.03, max_range_m=15.0,
+                       model_sigma_m=0.05, allow_upward=False) -> GroundMeasurement:
     """First-order pixel, SE(3), floor and model-error propagation.
 
     Exact provenance required; rejected inputs produce no measurement.
     Model sigma is a configurable error floor, not a calibrated accuracy claim.
     Scale uncertainty is not yet modeled: caller must validate metric map first.
     """
-    if (not camera.valid or camera.ref != obs.ref or not obs.identity_accepted
-            or not obs.feet_visible):
+    if (not camera.valid or camera.ref != obs.ref or not obs.identity_accepted):
         raise ValueError("Missing fresh identity-approved localized footpoint")
     if (not np.isfinite([max_age_s, floor_z_m, floor_sigma_m, max_range_m,
                          model_sigma_m]).all() or max_age_s <= 0 or
@@ -141,7 +178,7 @@ def ground_measurement(camera: LocalizedCamera, obs: Footpoint, *,
     if not 0 <= age <= max_age_s:
         raise ValueError("Stale or future observation")
     k, t, uv = camera.K, camera.T_WC, obs.uv
-    mean = _intersection(k, t, uv, floor_z_m, max_range_m)
+    mean = _intersection(k, t, uv, floor_z_m, max_range_m,allow_upward=allow_upward)
     # Analytic Jacobian with local world-axis rotation perturbations.
     ray = t[:3, :3] @ np.linalg.solve(k, [uv[0], uv[1], 1.0])
     center = t[:3, 3]

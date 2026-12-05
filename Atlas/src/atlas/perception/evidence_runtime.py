@@ -144,6 +144,7 @@ class EvidenceSession:
         accepted = False
         measurement = None
         innovation_sq = None
+        landmark_diagnostics = []
         if self.pose_invalidated:
             reason = "camera_pose_invalidated"
             self.belief = None
@@ -152,7 +153,24 @@ class EvidenceSession:
         elif not 0 <= (age_now-stamp)/1e9 <= self.max_age_s:
             reason = "stale_or_future_frame"
         elif uid and obs and obs.get("identity_accepted") is True:
-            if obs.get("feet_proxy_enabled") is not True:
+            if self.estimated_demo and "target_height_m" in self.camera:
+                from .demo_landmarks import choose_measurement
+                loc=LocalizedCamera(ref,self.camera["K"],self.camera["T_WC"],self.camera["pose_cov"],True)
+                m,measurement,landmark_diagnostics=choose_measurement(loc,obs,self.camera,uid,age_now,self.max_age_s,self.voxels)
+                reason="no_usable_height_landmark"
+                if m is not None:
+                    idx=self.voxels.index([*m.xy,.20])
+                    measurement["map_index"]=list(idx)
+                    measurement["shared_walkable"]=bool(self.demo_search.clear[idx[:2]]) if self.demo_search is not None else None
+                    if self.belief is None:
+                        self.belief=self.filter.initialize(m)
+                        accepted=True
+                    else:
+                        update=self.filter.update(self.belief,m)
+                        self.belief,accepted=update.belief,update.accepted
+                        innovation_sq=update.mahalanobis_sq
+                    reason="observed_"+measurement["method"] if accepted else "innovation_rejected"
+            elif obs.get("feet_proxy_enabled") is not True:
                 reason = "footpoint_proxy_not_enabled_or_clipped"
             elif obs.get("footpoint_kind") != "bbox_bottom_proxy":
                 reason = "unsupported_footpoint"
@@ -205,6 +223,7 @@ class EvidenceSession:
         if self.estimated_demo:
             out["ground_measurement"] = measurement
             out["innovation_mahalanobis_sq"] = innovation_sq
+            out["landmark_diagnostics"] = landmark_diagnostics
             out["debug"] = dict(search_initialized=self.demo_search is not None,
                 capture_age_ms=(age_now-stamp)/1e6, calibration_id=self.camera["calibration_id"],
                 stationary=p["stationary"], frame_observation=obs,
