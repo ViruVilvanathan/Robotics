@@ -1,0 +1,168 @@
+"""Offline MapAnything adapter. Requires a separately installed pinned upstream.
+
+No CUDA-specific build is required by this adapter. Actual native device
+compatibility and output accuracy must be checked on the intended machine.
+"""
+import argparse
+import json
+import os
+from pathlib import Path
+import subprocess
+import time
+import uuid
+import numpy as np
+from .capture import sha256
+from .scene import SceneBundle, align, export_ply
+
+
+def resolve_device(requested):
+    import torch
+    if requested=="auto":
+        return "mps" if torch.backends.mps.is_available() else (
+            "cuda" if torch.cuda.is_available() else "cpu")
+    if requested=="mps" and not torch.backends.mps.is_available():
+        raise RuntimeError("MPS requested but unavailable")
+    if requested=="cuda" and not torch.cuda.is_available():
+        raise RuntimeError("CUDA requested but unavailable")
+    if requested not in ("cpu","mps","cuda"):
+        raise ValueError("Unsupported device")
+    return requested
+
+
+class MapAnythingBackend:
+    def __init__(self, model_dir, source, revision, device):
+        self.model_dir=Path(model_dir).expanduser().resolve()
+        self.source=Path(source).expanduser().resolve()
+        self.revision=revision
+        self.device=resolve_device(device)
+
+    def reconstruct(self, scan_directory):
+        # Strict mode: do not silently download missing weights or fall back.
+        os.environ["HF_HUB_OFFLINE"]="1"
+        os.environ["TRANSFORMERS_OFFLINE"]="1"
+        import cv2
+        import torch
+        import mapanything
+        from mapanything.models import MapAnything
+        from mapanything.utils.image import preprocess_inputs
+        if not Path(mapanything.__file__).resolve().is_relative_to(self.source):
+            raise RuntimeError("MapAnything import is not from requested source")
+        actual=subprocess.check_output(["git","-C",str(self.source),"rev-parse","HEAD"],text=True).strip()
+        if not actual.startswith(self.revision) or len(self.revision)<7:
+            raise RuntimeError("MapAnything source revision mismatch")
+        if subprocess.check_output(["git","-C",str(self.source),"status","--porcelain",
+                                    "--untracked-files=no"],text=True).strip():
+            raise RuntimeError("MapAnything source has tracked modifications")
+        files=sorted(p for p in self.model_dir.rglob("*") if p.is_file()
+                     and p.suffix in (".json",".safetensors",".bin",".pth",".pt"))
+        if not files or not any(p.suffix!=".json" for p in files):
+            raise FileNotFoundError("Local model snapshot required")
+        hashes={str(p.relative_to(self.model_dir)):sha256(p) for p in files}
+        scan=Path(scan_directory)
+        manifest=json.loads((scan/"scan.json").read_text())
+        if (manifest.get("schema")!="atlas-scan/1" or
+                not manifest.get("static_scene_operator_assertion") or
+                manifest.get("stop_reason")=="camera_read_failed"):
+            raise ValueError("Incomplete or invalid scan")
+        rows=manifest["keyframes"]
+        if not 3<=len(rows)<=24:
+            raise ValueError("Initial memory bound: reconstruct 3–24 views")
+        c=manifest["calibration"]
+        K=np.asarray(c["K"],np.float32).reshape(3,3)
+        D=np.asarray(c["distortion"],np.float64)
+        views=[]
+        for row in rows:
+            file=(scan/row["file"]).resolve()
+            if not file.is_relative_to(scan.resolve()) or sha256(file)!=row["sha256"]:
+                raise ValueError("Scan frame integrity failure")
+            bgr=cv2.imread(str(file))
+            if bgr is None or bgr.shape[:2]!=(c["height"],c["width"]):
+                raise ValueError("Bad image size")
+            rgb=cv2.cvtColor(cv2.undistort(bgr,K,D),cv2.COLOR_BGR2RGB)
+            views.append(dict(img=rgb,intrinsics=K.copy()))
+        processed=preprocess_inputs(views)
+        model=MapAnything.from_pretrained(str(self.model_dir),local_files_only=True).to(self.device).eval()
+        params=sorted({str(p.device) for p in model.parameters()})
+        if not params or any(p.split(":")[0]!=self.device for p in params):
+            raise RuntimeError("Model parameters not on requested device")
+        start=time.perf_counter()
+        with torch.inference_mode():
+            predictions=model.infer(processed,memory_efficient_inference=True,
+                                    minibatch_size=1,use_amp=False,
+                                    apply_mask=True,mask_edges=True,
+                                    apply_confidence_mask=False)
+        if self.device=="mps":
+            torch.mps.synchronize()
+        elif self.device=="cuda":
+            torch.cuda.synchronize()
+        elapsed=time.perf_counter()-start
+        if len(predictions)!=len(rows):
+            raise RuntimeError("Unexpected number of reconstruction views")
+        def array(p,k):
+            return p[k].detach().float().cpu().numpy()[0]
+        xyz=[];rgb=[];conf=[];valid=[];ks=[];poses=[]
+        output_devices=[]
+        for p in predictions:
+            point=array(p,"pts3d")
+            score=array(p,"conf")
+            mask=array(p,"mask")
+            if mask.ndim==3 and mask.shape[-1]==1:
+                mask=mask[...,0]
+            z=array(p,"depth_z")
+            if z.ndim==3 and z.shape[-1]==1:
+                z=z[...,0]
+            colors=array(p,"img_no_norm")
+            if not np.isfinite(colors).all() or colors.min()<-1e-3 or colors.max()>255.001:
+                raise RuntimeError("Unexpected denormalized image range")
+            if colors.max()<=1.001:
+                colors=colors*255
+            output_devices.append(str(p["pts3d"].device))
+            xyz.append(point);rgb.append(np.rint(colors).clip(0,255).astype(np.uint8))
+            conf.append(score)
+            valid.append((mask>0)&(z>0)&np.isfinite(point).all(axis=-1)&np.isfinite(score))
+            ks.append(array(p,"intrinsics"));poses.append(array(p,"camera_poses"))
+        meta=dict(schema="atlas-scene/1",map_id=str(uuid.uuid4()),backend="MapAnything",
+                  metric_status="unvalidated",units="model-predicted metres; not verified",
+                  upstream_revision=actual,checkpoint_sha256=hashes,
+                  requested_device=self.device,parameter_devices=params,
+                  output_tensor_devices=output_devices,inference_seconds=elapsed,
+                  precision="AMP disabled",keyframes=rows,calibration=c,
+                  confidence_semantics="upstream model score, uncalibrated",
+                  dynamic_objects="operator static-room assertion; not automatically removed")
+        return SceneBundle(np.stack(xyz),np.stack(rgb),np.stack(conf),np.stack(valid),
+                           np.stack(ks),np.stack(poses),meta).validate()
+
+
+def main():
+    p=argparse.ArgumentParser(description=__doc__)
+    sub=p.add_subparsers(dest="command",required=True)
+    r=sub.add_parser("mapanything")
+    r.add_argument("--scan",required=True);r.add_argument("--source",required=True)
+    r.add_argument("--revision",required=True);r.add_argument("--model-dir",required=True)
+    r.add_argument("--device",choices=["auto","mps","cpu","cuda"],default="auto")
+    r.add_argument("--output",required=True)
+    a=sub.add_parser("align")
+    a.add_argument("--input",required=True);a.add_argument("--anchors",required=True)
+    a.add_argument("--output",required=True)
+    a.add_argument("--max-fit-m",type=float,default=.12)
+    a.add_argument("--max-holdout-m",type=float,default=.15)
+    v=sub.add_parser("ply")
+    v.add_argument("--input",required=True);v.add_argument("--output",required=True)
+    v.add_argument("--stride",type=int,default=4)
+    args=p.parse_args()
+    if args.command=="mapanything":
+        bundle=MapAnythingBackend(args.model_dir,args.source,args.revision,args.device).reconstruct(Path(args.scan))
+        bundle.save(args.output)
+        print(json.dumps(bundle.meta,indent=2))
+    elif args.command=="align":
+        bundle=align(SceneBundle.load(args.input),json.loads(Path(args.anchors).read_text()),
+                     max_fit_m=args.max_fit_m,max_holdout_m=args.max_holdout_m)
+        bundle.save(args.output)
+        print(json.dumps(bundle.meta["alignment"],indent=2))
+        bundle.require_metric()
+    else:
+        export_ply(SceneBundle.load(args.input),args.output,args.stride)
+
+
+if __name__=="__main__":
+    main()
