@@ -1,4 +1,4 @@
-"""Bounded calibrated scan collection. An empty static room is required.
+"""Bounded room scan collection with optional measured intrinsics.
 
 Webcam timestamps are host acquisition times, video timestamps are frame/FPS.
 Image acceptance uses blur, overlap and apparent displacement; these do not
@@ -38,15 +38,17 @@ def sha256(path):
 
 def collect(args):
     import cv2
-    c, K, D = calibration(args.calibration)
-    if c["camera_key"] != args.camera_key:
-        raise ValueError("Calibration camera identity mismatch")
+    c = None
+    if args.calibration:
+        c, K, D = calibration(args.calibration)
+        if c["camera_key"] != args.camera_key:
+            raise ValueError("Calibration camera identity mismatch")
     if not 3 <= args.max_keyframes <= 60 or args.max_seconds <= 0:
         raise ValueError("Invalid capture limits")
     folder = Path(args.output).expanduser().resolve()
     folder.mkdir(parents=True, exist_ok=False)
     cap = cv2.VideoCapture(args.video if args.video else args.camera)
-    if not args.video:
+    if not args.video and c is not None:
         cap.set(cv2.CAP_PROP_FRAME_WIDTH, c["width"])
         cap.set(cv2.CAP_PROP_FRAME_HEIGHT, c["height"])
     orb = cv2.ORB_create(nfeatures=1600)
@@ -57,6 +59,7 @@ def collect(args):
     frame_index = -1
     start = time.monotonic()
     reason = "capture_limit"
+    image_shape = (c["height"], c["width"]) if c is not None else None
     try:
         if not cap.isOpened():
             raise RuntimeError("Cannot open camera or video")
@@ -71,10 +74,13 @@ def collect(args):
             if not ok:
                 reason = "eof" if args.video else "camera_read_failed"
                 break
-            if bgr.shape[:2] != (c["height"], c["width"]):
-                raise ValueError("Capture resolution differs from calibration")
-            # Persist raw frame. Selection uses the exact undistorted K.
-            gray = cv2.cvtColor(cv2.undistort(bgr, K, D), cv2.COLOR_BGR2GRAY)
+            if image_shape is None:
+                image_shape = bgr.shape[:2]
+            if bgr.shape[:2] != image_shape:
+                raise ValueError("Capture resolution differs from the scan resolution")
+            # Persist raw frames. Use measured intrinsics for selection when available.
+            selection_frame = cv2.undistort(bgr, K, D) if c is not None else bgr
+            gray = cv2.cvtColor(selection_frame, cv2.COLOR_BGR2GRAY)
             blur = float(cv2.Laplacian(gray, cv2.CV_64F).var())
             kp, desc = orb.detectAndCompute(gray, None)
             decision = "accept"
@@ -121,7 +127,9 @@ def collect(args):
         cap.release()
         if args.preview:
             cv2.destroyAllWindows()
-    manifest = dict(schema="atlas-scan/1", calibration=c,
+    camera_source = (dict(camera_key=args.camera_key, width=image_shape[1], height=image_shape[0])
+                     if image_shape is not None else None)
+    manifest = dict(schema="atlas-scan/1", calibration=c, camera_source=camera_source,
                     timebase="media_frame_fps" if args.video else "host_monotonic_ns",
                     static_scene_operator_assertion=True,
                     frame_count=frame_index+1, keyframes=keyframes,
@@ -137,7 +145,7 @@ def main():
     p.add_argument("--camera", type=int, default=0)
     p.add_argument("--video")
     p.add_argument("--camera-key", required=True)
-    p.add_argument("--calibration", required=True)
+    p.add_argument("--calibration", help="Measured pinhole calibration for this camera and resolution")
     p.add_argument("--output", required=True)
     p.add_argument("--max-keyframes", type=int, default=12)
     p.add_argument("--max-seconds", type=float, default=90)

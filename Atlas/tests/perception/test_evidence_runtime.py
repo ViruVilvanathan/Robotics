@@ -5,7 +5,7 @@ from atlas.perception.evidence_runtime import EvidenceSession
 from atlas.perception.grid import VoxelMap
 
 
-def runtime():
+def runtime(mode="replay"):
     scene=SimpleNamespace(meta={"map_id":"m"},require_metric=lambda:None)
     grid=VoxelMap("m",np.array([-3.,-3.,0.]),.2,np.ones((30,30,10)),{})
     camera=dict(map_id="m",pose_kind="surveyed_stationary_physical",
@@ -14,7 +14,7 @@ def runtime():
                 distortion=[0,0,0,0,0],
                 T_WC=[[1,0,0,0],[0,-1,0,0],[0,0,-1,1.5],[0,0,0,1]],
                 pose_cov=(np.eye(6)*.001).tolist(),pixel_sigma=4.)
-    return EvidenceSession(scene,grid,camera)
+    return EvidenceSession(scene,grid,camera,mode=mode)
 
 
 def event(frame,stamp,obs=None,stationary=True):
@@ -47,3 +47,28 @@ def test_motion_invalidates_fixed_pose():
     s.consume(event(2,2_000_000_000))
     assert s.consume(event(3,3_000_000_000,stationary=False))["reason"]=="camera_pose_invalidated"
     assert s.consume(event(4,4_000_000_000))["reason"]=="camera_pose_invalidated"
+
+
+def test_new_pose_keeps_same_live_posterior_until_prediction_horizon():
+    pytest.importorskip("cv2")
+    first_session = runtime("live")
+    obs = dict(identity_accepted=True, feet_proxy_enabled=True,
+               footpoint_kind="bbox_bottom_proxy", uv=[320, 240])
+    first_session.consume(event(1, 1_000_000_000, obs), now_ns=1_000_000_000)
+    saved = first_session.checkpoint()
+    first_session.consume(event(2, 1_200_000_000, stationary=False), now_ns=1_200_000_000)
+
+    resumed = runtime("live")
+    resumed.restore_checkpoint(saved)
+    missing = resumed.consume(event(3, 1_400_000_000), now_ns=1_400_000_000)
+    assert missing["status"] == "PREDICTED"
+    assert missing["belief"]["observations"] == 1
+    assert not missing["measurement_accepted"]
+    assert missing["predicted_trajectory"][0]["time_ns"] == 1_400_000_000
+    assert missing["predicted_trajectory"][-1]["time_ns"] == 2_500_000_000
+    same_target = resumed.consume(event(4, 1_500_000_000, obs), now_ns=1_500_000_000)
+    assert same_target["belief"]["observations"] == 2
+    assert resumed.consume(event(5, 3_100_000_000), now_ns=3_100_000_000)["status"] == "UNKNOWN"
+
+    with pytest.raises(ValueError, match="live map, camera and calibration"):
+        runtime("live").restore_checkpoint(dict(saved, source_id="another webcam run"))

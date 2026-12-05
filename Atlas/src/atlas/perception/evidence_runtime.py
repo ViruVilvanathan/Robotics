@@ -9,7 +9,7 @@ import sys
 import time
 import numpy as np
 from .geometry import FrameRef, LocalizedCamera, Footpoint, ground_measurement
-from .belief import ConstantVelocity
+from .belief import Belief, ConstantVelocity
 from .grid import VoxelMap, from_scene
 from .scene import SceneBundle
 from .planner import plan
@@ -38,6 +38,34 @@ class EvidenceSession:
         self.pose_started = False
         self.last_plan_ns = None
 
+    def checkpoint(self):
+        """Persist only a live posterior backed by a physical observation."""
+        belief = self.belief
+        if self.mode != "live" or belief is None or belief.status != "OBSERVED":
+            raise ValueError("A current observed live belief is required")
+        return dict(schema="atlas-belief-checkpoint/1", map_id=belief.map_id,
+                    source_id=self.camera["source_id"], calibration_id=self.camera["calibration_id"],
+                    episode_id=belief.session_id, target_uid=belief.target_uid,
+                    frame_id=self.last_frame, time_ns=belief.time_ns, mean=belief.mean.tolist(),
+                    P=belief.P.tolist(), observation_count=belief.observation_count)
+
+    def restore_checkpoint(self, checkpoint):
+        """Resume the same physical source after independently relocalizing it."""
+        if (self.mode != "live" or self.last_frame != -1 or
+                checkpoint.get("schema") != "atlas-belief-checkpoint/1" or
+                checkpoint.get("map_id") != self.voxels.map_id or
+                checkpoint.get("source_id") != self.camera["source_id"] or
+                checkpoint.get("calibration_id") != self.camera["calibration_id"]):
+            raise ValueError("Checkpoint does not match this live map, camera and calibration")
+        frame_id, stamp = checkpoint["frame_id"], checkpoint["time_ns"]
+        if type(frame_id) is not int or frame_id < 0 or type(stamp) is not int:
+            raise ValueError("Invalid checkpoint frame provenance")
+        belief = Belief(checkpoint["target_uid"], checkpoint["episode_id"], checkpoint["map_id"],
+                        stamp, stamp, checkpoint["mean"], checkpoint["P"],
+                        checkpoint["observation_count"])
+        self.belief = belief
+        self.episode, self.last_frame, self.last_ns = belief.session_id, frame_id, stamp
+
     def consume(self, event, now_ns=None):
         if event.get("kind") != "atlas_frame":
             return None
@@ -63,8 +91,10 @@ class EvidenceSession:
         ref = FrameRef(episode, p["source_id"], fid, stamp,
                        self.voxels.map_id, self.camera["calibration_id"])
         uid = p["target_uid"]
-        if self.belief is not None and self.belief.target_uid != uid:
-            self.belief = None
+        if self.belief is not None:
+            gap_s = (stamp - self.belief.last_observation_ns) / 1e9
+            if self.belief.target_uid != uid or gap_s > self.max_gap_s:
+                self.belief = None
         if p["stationary"]:
             self.pose_started = True
         elif self.pose_started:
@@ -99,7 +129,7 @@ class EvidenceSession:
                 try:
                     m = ground_measurement(loc,foot,now_ns=age_now,
                                            max_age_s=self.max_age_s)
-                    if self.belief is None or self.belief.gap_s > self.max_gap_s or (stamp-self.belief.last_observation_ns)/1e9 > self.max_gap_s:
+                    if self.belief is None:
                         self.belief = self.filter.initialize(m)
                         accepted = True
                     else:
@@ -116,7 +146,7 @@ class EvidenceSession:
                    camera_pose_kind=self.camera["pose_kind"],
                    status="UNKNOWN",belief=None,candidates=[])
         b = self.belief
-        if b is None or b.gap_s > self.max_gap_s:
+        if b is None:
             return out
         # Never show a stale frame as a current observed live belief.
         if self.mode=="live" and not 0 <= (age_now-stamp)/1e9 <= self.max_age_s:
@@ -125,6 +155,13 @@ class EvidenceSession:
         out.update(status=b.status,belief=dict(mean=b.mean.tolist(),P=b.P.tolist(),
                    gap_s=b.gap_s,observations=b.observation_count,
                    ellipse95_m=radii.tolist(),angle_rad=angle))
+        if b.status == "PREDICTED":
+            remaining_ns = max(0, b.last_observation_ns + int(self.max_gap_s * 1e9) - stamp)
+            out["predicted_trajectory"] = [
+                dict(time_ns=forecast.time_ns, xy=forecast.mean[:2].tolist())
+                for forecast in (self.filter.predict(b, stamp + remaining_ns * step // 4)
+                                 for step in range(5))
+            ]
         if (self.robot_xy is not None and b.status=="PREDICTED" and
                 (self.last_plan_ns is None or stamp-self.last_plan_ns>=500_000_000)):
             self.last_plan_ns = stamp
@@ -137,6 +174,7 @@ class EvidenceSession:
                     max_candidates=32,samples=32)
                 out["candidates"]=[asdict(c) for c in candidates[:8]]
                 out["plan_execution"]="simulation_only"
+                out["plan_time_ns"] = stamp
         return out
 
 

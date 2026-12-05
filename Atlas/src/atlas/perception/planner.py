@@ -11,6 +11,9 @@ import numpy as np
 from .belief import Belief, ConstantVelocity
 from .grid import VoxelMap
 
+ROBOT_SPEED_M_S = 0.6
+ROBOT_TURN_RAD_S = 1.5
+
 
 def paths_from(clear,start):
     """Shortest four-connected paths; all cells must have full clearance."""
@@ -58,9 +61,46 @@ class Candidate:
     score: float
 
 
+class SimulatedRecovery:
+    """Execute a planned route with the same turn and travel rates as the planner."""
+
+    def __init__(self, path_xy, initial_yaw, final_yaw):
+        route = np.asarray(path_xy, dtype=float)
+        if (route.ndim != 2 or route.shape[1] != 2 or len(route) == 0 or
+                not np.isfinite(route).all() or not np.isfinite([initial_yaw, final_yaw]).all()):
+            raise ValueError("Invalid simulated recovery path")
+        self.waypoints = [(0., route[0], float(wrap(initial_yaw)))]
+        for begin, end in zip(route, route[1:]):
+            delta = end - begin
+            length = float(np.linalg.norm(delta))
+            if length > 0.:
+                yaw = float(np.arctan2(delta[1], delta[0]))
+                self._advance(begin, yaw, abs(wrap(yaw - self.waypoints[-1][2])) / ROBOT_TURN_RAD_S)
+                self._advance(end, yaw, length / ROBOT_SPEED_M_S)
+        self._advance(route[-1], float(wrap(final_yaw)),
+                      abs(wrap(final_yaw - self.waypoints[-1][2])) / ROBOT_TURN_RAD_S)
+
+    def _advance(self, xy, yaw, duration_s):
+        if duration_s > 0.:
+            self.waypoints.append((self.waypoints[-1][0] + duration_s, xy, yaw))
+
+    def pose_at(self, elapsed_s):
+        duration, xy, yaw = self.waypoints[-1]
+        elapsed = min(max(float(elapsed_s), 0.), duration)
+        for (start_s, start_xy, start_yaw), (end_s, end_xy, end_yaw) in zip(
+                self.waypoints, self.waypoints[1:]):
+            if elapsed < end_s:
+                fraction = (elapsed - start_s) / (end_s - start_s)
+                xy = start_xy + fraction * (end_xy - start_xy)
+                yaw = wrap(start_yaw + fraction * wrap(end_yaw - start_yaw))
+                break
+        return dict(xy=xy.tolist(), yaw_rad=float(yaw), elapsed_s=elapsed,
+                    duration_s=duration, state="moving" if elapsed < duration else "arrived")
+
+
 def plan(voxels: VoxelMap, belief: Belief, filter_: ConstantVelocity, *,
          robot_xy, robot_yaw, robot_radius=.22, robot_height=.45,
-         camera_height=1.15, target_height=1.2, speed=.6, turn_rate=1.5,
+         camera_height=1.15, target_height=1.2, speed=ROBOT_SPEED_M_S, turn_rate=ROBOT_TURN_RAD_S,
          horizontal_fov_deg=75.,vertical_fov_deg=55.,range_m=7.,
          max_arrival_s=1.5,travel_cost=.05,detect_proxy=1.,identity_proxy=1.,
          samples=128,seed=5,candidate_stride=2,max_candidates=256):

@@ -29,6 +29,49 @@ def resolve_device(requested):
     return requested
 
 
+def load_scan_inputs(scan_directory):
+    import cv2
+
+    scan = Path(scan_directory).resolve()
+    manifest = json.loads((scan / "scan.json").read_text())
+    if (manifest.get("schema") != "atlas-scan/1" or
+            manifest.get("static_scene_operator_assertion") is not True or
+            manifest.get("stop_reason") == "camera_read_failed"):
+        raise ValueError("Incomplete or invalid scan")
+    rows = manifest["keyframes"]
+    if not 3 <= len(rows) <= 24:
+        raise ValueError("Reconstruction requires 3–24 keyframes")
+
+    calibration = manifest["calibration"]
+    camera_source = manifest.get("camera_source", calibration)
+    if (not isinstance(camera_source, dict) or not camera_source.get("camera_key") or
+            any(type(camera_source.get(key)) is not int or camera_source[key] <= 0
+                for key in ("width", "height"))):
+        raise ValueError("Scan is missing camera identity or image dimensions")
+    if calibration is not None:
+        if any(calibration[key] != camera_source[key] for key in ("camera_key", "width", "height")):
+            raise ValueError("Scan camera and calibration metadata differ")
+        K = np.asarray(calibration["K"], np.float32).reshape(3, 3)
+        D = np.asarray(calibration["distortion"], np.float64)
+
+    image_shape = (camera_source["height"], camera_source["width"])
+    views = []
+    for row in rows:
+        file = (scan / row["file"]).resolve()
+        if not file.is_relative_to(scan) or sha256(file) != row["sha256"]:
+            raise ValueError("Scan frame integrity failure")
+        bgr = cv2.imread(str(file))
+        if bgr is None or bgr.shape[:2] != image_shape:
+            raise ValueError("Keyframe dimensions differ from the scan")
+        if calibration is None:
+            view = dict(img=cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB))
+        else:
+            rgb = cv2.cvtColor(cv2.undistort(bgr, K, D), cv2.COLOR_BGR2RGB)
+            view = dict(img=rgb, intrinsics=K.copy())
+        views.append(view)
+    return manifest, views
+
+
 class MapAnythingBackend:
     def __init__(self, model_dir, source, revision, device):
         self.model_dir=Path(model_dir).expanduser().resolve()
@@ -40,7 +83,6 @@ class MapAnythingBackend:
         # Strict mode: do not silently download missing weights or fall back.
         os.environ["HF_HUB_OFFLINE"]="1"
         os.environ["TRANSFORMERS_OFFLINE"]="1"
-        import cv2
         import torch
         import mapanything
         from mapanything.models import MapAnything
@@ -57,34 +99,19 @@ class MapAnythingBackend:
                      and p.suffix in (".json",".safetensors",".bin",".pth",".pt"))
         if not files or not any(p.suffix!=".json" for p in files):
             raise FileNotFoundError("Local model snapshot required")
+        print(f"Verifying {len(files)} local checkpoint files", flush=True)
         hashes={str(p.relative_to(self.model_dir)):sha256(p) for p in files}
-        scan=Path(scan_directory)
-        manifest=json.loads((scan/"scan.json").read_text())
-        if (manifest.get("schema")!="atlas-scan/1" or
-                not manifest.get("static_scene_operator_assertion") or
-                manifest.get("stop_reason")=="camera_read_failed"):
-            raise ValueError("Incomplete or invalid scan")
+        manifest, views = load_scan_inputs(scan_directory)
         rows=manifest["keyframes"]
-        if not 3<=len(rows)<=24:
-            raise ValueError("Initial memory bound: reconstruct 3–24 views")
         c=manifest["calibration"]
-        K=np.asarray(c["K"],np.float32).reshape(3,3)
-        D=np.asarray(c["distortion"],np.float64)
-        views=[]
-        for row in rows:
-            file=(scan/row["file"]).resolve()
-            if not file.is_relative_to(scan.resolve()) or sha256(file)!=row["sha256"]:
-                raise ValueError("Scan frame integrity failure")
-            bgr=cv2.imread(str(file))
-            if bgr is None or bgr.shape[:2]!=(c["height"],c["width"]):
-                raise ValueError("Bad image size")
-            rgb=cv2.cvtColor(cv2.undistort(bgr,K,D),cv2.COLOR_BGR2RGB)
-            views.append(dict(img=rgb,intrinsics=K.copy()))
+        print(f"Preparing {len(views)} scan keyframes", flush=True)
         processed=preprocess_inputs(views)
+        print(f"Loading MapAnything on {self.device}", flush=True)
         model=MapAnything.from_pretrained(str(self.model_dir),local_files_only=True).to(self.device).eval()
         params=sorted({str(p.device) for p in model.parameters()})
         if not params or any(p.split(":")[0]!=self.device for p in params):
             raise RuntimeError("Model parameters not on requested device")
+        print(f"Reconstructing {len(views)} views on {self.device}", flush=True)
         start=time.perf_counter()
         with torch.inference_mode():
             predictions=model.infer(processed,memory_efficient_inference=True,
@@ -122,11 +149,13 @@ class MapAnythingBackend:
             valid.append((mask>0)&(z>0)&np.isfinite(point).all(axis=-1)&np.isfinite(score))
             ks.append(array(p,"intrinsics"));poses.append(array(p,"camera_poses"))
         meta=dict(schema="atlas-scene/1",map_id=str(uuid.uuid4()),backend="MapAnything",
-                  metric_status="unvalidated",units="model-predicted metres; not verified",
+                  metric_status="unvalidated",units="unvalidated model scale",
                   upstream_revision=actual,checkpoint_sha256=hashes,
                   requested_device=self.device,parameter_devices=params,
                   output_tensor_devices=output_devices,inference_seconds=elapsed,
                   precision="AMP disabled",keyframes=rows,calibration=c,
+                  camera_source=manifest.get("camera_source", c),
+                  intrinsics_input="image_only" if c is None else "measured_calibration",
                   confidence_semantics="upstream model score, uncalibrated",
                   dynamic_objects="operator static-room assertion; not automatically removed")
         return SceneBundle(np.stack(xyz),np.stack(rgb),np.stack(conf),np.stack(valid),
@@ -152,6 +181,7 @@ def main():
     args=p.parse_args()
     if args.command=="mapanything":
         bundle=MapAnythingBackend(args.model_dir,args.source,args.revision,args.device).reconstruct(Path(args.scan))
+        print("Saving reconstruction", flush=True)
         bundle.save(args.output)
         print(json.dumps(bundle.meta,indent=2))
     elif args.command=="align":
