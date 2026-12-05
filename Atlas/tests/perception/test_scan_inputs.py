@@ -4,7 +4,7 @@ import numpy as np
 import pytest
 
 from atlas.perception.capture import sha256
-from atlas.perception.reconstruct import load_scan_inputs
+from atlas.perception.reconstruct import load_scan_inputs, verify_reconstructed_rgb
 
 
 @pytest.mark.parametrize("mode", ["legacy_calibrated", "calibrated", "image_only"])
@@ -41,3 +41,12 @@ def test_scan_inputs_preserve_measured_intrinsics_and_accept_image_only(tmp_path
     (tmp_path / keyframes[0]["file"]).write_bytes(b"changed")
     with pytest.raises(ValueError, match="integrity"):
         load_scan_inputs(tmp_path)
+
+
+def test_reconstruction_rejects_rgb_from_another_view():
+    first = np.full((2, 3, 3), 64, dtype=np.uint8)
+    second = np.full_like(first, 192)
+    upstream_rgb = first.astype(np.float32) / 255
+    np.testing.assert_array_equal(verify_reconstructed_rgb(upstream_rgb, first, 0), first)
+    with pytest.raises(RuntimeError, match="view 1 RGB differs"):
+        verify_reconstructed_rgb(upstream_rgb, second, 1)

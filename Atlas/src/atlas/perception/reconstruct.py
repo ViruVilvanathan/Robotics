@@ -72,6 +72,17 @@ def load_scan_inputs(scan_directory):
     return manifest, views
 
 
+def verify_reconstructed_rgb(colors, expected, view_index):
+    if not np.isfinite(colors).all() or colors.min() < -1e-3 or colors.max() > 255.001:
+        raise RuntimeError("Unexpected denormalized image range")
+    if colors.max() <= 1.001:
+        colors = colors * 255
+    rgb = np.rint(colors).clip(0, 255).astype(np.uint8)
+    if not np.array_equal(rgb, expected):
+        raise RuntimeError(f"Reconstruction view {view_index} RGB differs from its input keyframe")
+    return rgb
+
+
 class MapAnythingBackend:
     def __init__(self, model_dir, source, revision, device):
         self.model_dir=Path(model_dir).expanduser().resolve()
@@ -86,7 +97,7 @@ class MapAnythingBackend:
         import torch
         import mapanything
         from mapanything.models import MapAnything
-        from mapanything.utils.image import preprocess_inputs
+        from mapanything.utils.image import preprocess_inputs, rgb as denormalize_rgb
         if not Path(mapanything.__file__).resolve().is_relative_to(self.source):
             raise RuntimeError("MapAnything import is not from requested source")
         actual=subprocess.check_output(["git","-C",str(self.source),"rev-parse","HEAD"],text=True).strip()
@@ -111,6 +122,17 @@ class MapAnythingBackend:
         params=sorted({str(p.device) for p in model.parameters()})
         if not params or any(p.split(":")[0]!=self.device for p in params):
             raise RuntimeError("Model parameters not on requested device")
+        expected_rgb = [
+            np.rint(denormalize_rgb(view["img"], view["data_norm_type"][0])[0] * 255).astype(np.uint8)
+            for view in processed
+        ]
+        if self.device == "mps":
+            # Upstream replaces tensors in place during asynchronous transfers.
+            # Stage inputs synchronously to preserve distinct source keyframes.
+            for view in processed:
+                for key in ("img", "intrinsics"):
+                    if key in view:
+                        view[key] = view[key].to(self.device, non_blocking=False)
         print(f"Reconstructing {len(views)} views on {self.device}", flush=True)
         start=time.perf_counter()
         with torch.inference_mode():
@@ -129,7 +151,7 @@ class MapAnythingBackend:
             return p[k].detach().float().cpu().numpy()[0]
         xyz=[];rgb=[];conf=[];valid=[];ks=[];poses=[]
         output_devices=[]
-        for p in predictions:
+        for index, p in enumerate(predictions):
             point=array(p,"pts3d")
             score=array(p,"conf")
             mask=array(p,"mask")
@@ -138,13 +160,9 @@ class MapAnythingBackend:
             z=array(p,"depth_z")
             if z.ndim==3 and z.shape[-1]==1:
                 z=z[...,0]
-            colors=array(p,"img_no_norm")
-            if not np.isfinite(colors).all() or colors.min()<-1e-3 or colors.max()>255.001:
-                raise RuntimeError("Unexpected denormalized image range")
-            if colors.max()<=1.001:
-                colors=colors*255
+            colors = verify_reconstructed_rgb(array(p, "img_no_norm"), expected_rgb[index], index)
             output_devices.append(str(p["pts3d"].device))
-            xyz.append(point);rgb.append(np.rint(colors).clip(0,255).astype(np.uint8))
+            xyz.append(point);rgb.append(colors)
             conf.append(score)
             valid.append((mask>0)&(z>0)&np.isfinite(point).all(axis=-1)&np.isfinite(score))
             ks.append(array(p,"intrinsics"));poses.append(array(p,"camera_poses"))
@@ -154,6 +172,7 @@ class MapAnythingBackend:
                   requested_device=self.device,parameter_devices=params,
                   output_tensor_devices=output_devices,inference_seconds=elapsed,
                   precision="AMP disabled",keyframes=rows,calibration=c,
+                  input_rgb_verified=True,
                   camera_source=manifest.get("camera_source", c),
                   intrinsics_input="image_only" if c is None else "measured_calibration",
                   confidence_semantics="upstream model score, uncalibrated",
