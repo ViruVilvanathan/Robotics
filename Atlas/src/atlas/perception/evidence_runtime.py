@@ -58,6 +58,8 @@ class EvidenceSession:
         if self.estimated_demo:
             from .demo_search import DemoSearch
             self.demo_search = DemoSearch(voxels, camera) if robot_xy is not None else None
+            if self.demo_search is not None:
+                self.demo_search._routes(robot_xy,robot_yaw)
         self.belief = None
         self.episode = None
         self.last_frame = -1
@@ -217,6 +219,7 @@ class EvidenceSession:
             out["prediction_phase"] = ("short_term" if b.gap_s <= self.prediction_horizon_s
                                        else "search_only")
             if self.estimated_demo and self.demo_search is not None and self.last_observed is not None:
+                out["search_policy"] = "map_conditioned"
                 out["search_region"] = self.demo_search.region(self.last_observed,self.filter,stamp)
             elif self.estimated_demo:
                 try:
@@ -230,8 +233,11 @@ class EvidenceSession:
             # Simulated pose only. Bound workload and remaining prediction horizon.
             remaining=(deadline_ns-age_now)/1e9
             if remaining>0 and self.demo_search is not None and self.last_observed is not None:
-                out["candidates"],out["occluder"],out["planning_reason"] = self.demo_search.plan(
-                    self.last_observed,self.filter,age_now,self.robot_xy,self.robot_yaw)
+                try:
+                    out["candidates"],out["occluder"],out["planning_reason"] = self.demo_search.plan(
+                        self.last_observed,self.filter,age_now,self.robot_xy,self.robot_yaw)
+                except ValueError as exc:
+                    out["planning_reason"] = str(exc)
                 out["plan_time_ns"] = stamp
                 out["plan_execution"] = "estimated_advisory"
                 out["plan_valid_until_ns"] = min(deadline_ns, stamp+1_500_000_000)

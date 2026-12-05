@@ -144,6 +144,7 @@ class DemoSearch:
         return dict(schema="atlas-search-region/1", runs=runs,
                     conditional_probability=float(p[order[:n]].sum()),
                     supported_prior_mass=mass, area_m2=n*self.r**2,
+                    peak_xy=self.xy[order[0]].tolist(),
                     policy="reachable_known_floor_conditional")
 
     def _routes(self, robot_xy, yaw):
@@ -159,19 +160,33 @@ class DemoSearch:
         if not dist:
             return []
         # Coarse physical spacing, not nearest N cells of a high-resolution grid.
-        reachable = [c for c,d in dist.items() if d*self.r <= SPEED_M_S*ARRIVAL_BUDGET_S]
+        reachable = [c for c,d in dist.items() if c!=start and d*self.r <= SPEED_M_S*ARRIVAL_BUDGET_S]
+        # Physical lattice decimation plus a near and far cell, then cap route work.
+        stride=max(1,int(np.ceil(.15/self.r)))
+        pool=[c for c in reachable if c[0]%stride==0 and c[1]%stride==0]
+        if reachable:
+            pool.extend([min(reachable,key=lambda c:(dist[c],c)),max(reachable,key=lambda c:(dist[c],c))])
+        pool=list(set(pool))
+        if len(pool)>512:
+            pool=distributed_cells(pool,start,self.r,512)
         # Compute full transit cost before selecting a spatially diverse subset.
         routes = {}
-        for c in reachable:
-            if c == start:
-                continue
-            raw = [robot_xy]+[self.origin+(np.asarray(q)+.5)*self.r for q in _path(prev,start,c)]
+        for c in pool:
+            # The segment to the first adjacent cell stays inside the union of
+            # the clear start cell and that adjacent cell; avoid a spurious
+            # turn to the current cell centre.
+            raw = [robot_xy]+[self.origin+(np.asarray(q)+.5)*self.r for q in _path(prev,start,c)[1:]]
             route = compress_route(raw)
             length, transit, heading = route_cost(route,yaw)
             if transit <= ARRIVAL_BUDGET_S:
                 routes[c] = (route,length,transit,heading)
         self.routes = [(np.asarray([robot_xy],float),0.,0.,float(yaw))]
-        self.routes.extend(routes[c] for c in distributed_cells(list(routes),start,self.r))
+        selected=distributed_cells(list(routes),start,self.r)
+        if routes:
+            near=min(routes,key=lambda c:(routes[c][1],c))
+            if near not in selected and len(selected)<MAX_VIEWS:
+                selected.append(near)
+        self.routes.extend(routes[c] for c in selected)
         return self.routes
 
     def _sample(self, anchor, filter_, stamp):
