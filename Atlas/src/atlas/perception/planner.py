@@ -7,12 +7,65 @@ block both motion and optimistic visibility.
 from dataclasses import dataclass
 from heapq import heappop,heappush
 import math
+import hashlib
+import json
 import numpy as np
 from .belief import Belief, ConstantVelocity
 from .grid import VoxelMap
 
 ROBOT_SPEED_M_S = 0.6
 ROBOT_TURN_RAD_S = 1.5
+ROBOT_RADIUS_M = .22
+ROBOT_HEIGHT_M = .45
+FLOOR_MARGIN_M = .12
+TARGET_HEIGHT_M = 1.2
+
+
+def traversability(voxels, robot_height=ROBOT_HEIGHT_M, robot_radius=ROBOT_RADIUS_M):
+    """The exact configuration-space grid used by path search."""
+    return voxels.ground_clearance(robot_height, robot_radius, floor_margin_m=FLOOR_MARGIN_M)
+
+
+def planning_grid(voxels, *, max_cells=250_000):
+    """Export the planner's exact XY cells, without decimation.
+
+    [ix,iy]: 0 unknown, 1 occupied, 2 free but insufficient footprint
+    clearance, 3 traversable. Visibility uses the underlying 3D voxels.
+    """
+    if math.prod(voxels.state.shape[:2]) > max_cells:
+        raise ValueError("Planning grid exceeds exact display budget")
+    clear = traversability(voxels)
+    z0 = int(np.floor((FLOOR_MARGIN_M-voxels.origin[2])/voxels.resolution))
+    z1 = int(np.floor((ROBOT_HEIGHT_M-voxels.origin[2])/voxels.resolution))
+    band = voxels.state[:,:,z0:z1+1]
+    cells = np.zeros(clear.shape, dtype=np.uint8)
+    cells[(band == 1).all(axis=2)] = 2
+    cells[(band == 2).any(axis=2)] = 1
+    cells[clear] = 3
+    policy = dict(map_id=voxels.map_id, origin=voxels.origin.tolist(),
+                  resolution=float(voxels.resolution), shape=list(clear.shape),
+                  robot_height_m=ROBOT_HEIGHT_M, robot_radius_m=ROBOT_RADIUS_M,
+                  floor_margin_m=FLOOR_MARGIN_M)
+    digest = hashlib.sha256(json.dumps(policy,sort_keys=True).encode())
+    digest.update(np.ascontiguousarray(voxels.state).tobytes())
+    return dict(schema="atlas-planning-grid/1", **policy, grid_id=digest.hexdigest(),
+                rows=["".join(map(str,row)) for row in cells])
+
+
+def occluding_voxel(voxels, camera_xyz, target_xy):
+    """First *known occupied* voxel on the hypothesized camera-to-target ray.
+
+    If unknown space occurs first, do not attribute the disappearance to a
+    specific obstacle. This is a map-conditioned hypothesis, not proof.
+    """
+    for idx in voxels.ray_indices(camera_xyz, [*target_xy, TARGET_HEIGHT_M]):
+        if idx is None or voxels.state[idx] == 0:
+            return None
+        if voxels.state[idx] == 2:
+            lower = voxels.origin + np.asarray(idx) * voxels.resolution
+            return dict(kind="mapped_occlusion_hypothesis", index=list(map(int,idx)),
+                        lower=lower.tolist(), upper=(lower+voxels.resolution).tolist())
+    return None
 
 
 def paths_from(clear,start):
@@ -99,8 +152,8 @@ class SimulatedRecovery:
 
 
 def plan(voxels: VoxelMap, belief: Belief, filter_: ConstantVelocity, *,
-         robot_xy, robot_yaw, robot_radius=.22, robot_height=.45,
-         camera_height=1.15, target_height=1.2, speed=ROBOT_SPEED_M_S, turn_rate=ROBOT_TURN_RAD_S,
+         robot_xy, robot_yaw, robot_radius=ROBOT_RADIUS_M, robot_height=ROBOT_HEIGHT_M,
+         camera_height=1.15, target_height=TARGET_HEIGHT_M, speed=ROBOT_SPEED_M_S, turn_rate=ROBOT_TURN_RAD_S,
          horizontal_fov_deg=75.,vertical_fov_deg=55.,range_m=7.,
          max_arrival_s=1.5,travel_cost=.05,detect_proxy=1.,identity_proxy=1.,
          samples=128,seed=5,candidate_stride=2,max_candidates=256):
@@ -115,7 +168,7 @@ def plan(voxels: VoxelMap, belief: Belief, filter_: ConstantVelocity, *,
             not 0<=detect_proxy<=1 or not 0<=identity_proxy<=1 or
             not 8<=samples<=4096 or candidate_stride<1 or max_candidates<1):
         raise ValueError("Invalid planning settings")
-    clear=voxels.ground_clearance(robot_height,robot_radius)
+    clear=traversability(voxels,robot_height,robot_radius)
     start3=voxels.index([*robot_xy,.2])
     if start3 is None:
         return []

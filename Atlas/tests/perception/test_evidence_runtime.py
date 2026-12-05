@@ -127,3 +127,19 @@ def test_explicit_estimated_demo_preserves_default_gate_and_identity():
     assert demo.consume(event(2,1_200_000_000))["status"] == "PREDICTED"
     assert demo.consume(event(3,1_400_000_000,stationary=False))["status"] == "UNKNOWN"
     assert demo.consume(event(4,1_600_000_000,obs))["status"] == "UNKNOWN"
+
+
+def test_planning_grid_exact_and_occluder_unknown_blocks_attribution():
+    from atlas.perception.planner import planning_grid, traversability, occluding_voxel
+    state = np.ones((20,20,10), np.uint8)
+    state[10,10,1:8] = 2
+    v = VoxelMap("m", [0.,0.,0.], .2, state, {})
+    g = planning_grid(v)
+    rendered = np.array([[int(c) for c in row] for row in g["rows"]])
+    assert np.array_equal(rendered == 3, traversability(v))
+    assert rendered[10,10] == 1
+    hit = occluding_voxel(v, [1.1,2.1,1.2], [3.1,2.1])
+    assert hit["index"][:2] == [10,10]
+    v.state[8,10,:] = 0
+    assert occluding_voxel(v, [1.1,2.1,1.2], [3.1,2.1]) is None
+    assert planning_grid(v)["grid_id"] != g["grid_id"]

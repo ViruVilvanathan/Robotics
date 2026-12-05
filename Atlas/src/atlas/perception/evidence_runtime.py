@@ -13,7 +13,7 @@ from .geometry import FrameRef, LocalizedCamera, Footpoint, ground_measurement
 from .belief import Belief, ConstantVelocity
 from .grid import VoxelMap, from_scene
 from .scene import SceneBundle
-from .planner import plan
+from .planner import plan, planning_grid, occluding_voxel
 
 
 class EvidenceSession:
@@ -60,6 +60,7 @@ class EvidenceSession:
         self.pose_invalidated = False
         self.pose_started = False
         self.last_plan_ns = None
+        self.planning_grid_id = planning_grid(voxels)["grid_id"] if self.estimated_demo else None
 
     def checkpoint(self):
         """Persist only a live posterior backed by a physical observation."""
@@ -173,7 +174,7 @@ class EvidenceSession:
                    target_uid=uid,reason=reason,measurement_accepted=accepted,
                    camera_pose_kind=self.camera["pose_kind"],
                    status="UNKNOWN",belief=None,candidates=[],
-                   estimated_demo=self.estimated_demo,
+                   estimated_demo=self.estimated_demo, planning_grid_id=self.planning_grid_id,
                    physical_safety_validated=False)
         b = self.belief
         if b is None:
@@ -199,6 +200,12 @@ class EvidenceSession:
         if b.status == "PREDICTED":
             out["prediction_phase"] = ("short_term" if b.gap_s <= self.prediction_horizon_s
                                        else "search_only")
+            if self.estimated_demo:
+                try:
+                    out["occluder"] = occluding_voxel(self.voxels,
+                        np.asarray(self.camera["T_WC"])[:3,3], b.mean[:2])
+                except ValueError:
+                    out["occluder"] = None
         if (self.robot_xy is not None and b.status=="PREDICTED" and
                 (self.last_plan_ns is None or stamp-self.last_plan_ns>=500_000_000)):
             self.last_plan_ns = stamp
