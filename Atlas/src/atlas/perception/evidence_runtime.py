@@ -157,7 +157,7 @@ class EvidenceSession:
                 from .demo_landmarks import choose_measurement
                 loc=LocalizedCamera(ref,self.camera["K"],self.camera["T_WC"],self.camera["pose_cov"],True)
                 m,measurement,landmark_diagnostics=choose_measurement(loc,obs,self.camera,uid,age_now,self.max_age_s,self.voxels)
-                reason="no_usable_height_landmark"
+                reason="no_usable_box_projection"
                 if m is not None:
                     idx=self.voxels.index([*m.xy,.20])
                     measurement["map_index"]=[int(v) for v in idx]

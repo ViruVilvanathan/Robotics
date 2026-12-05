@@ -1,7 +1,7 @@
 """Identity-associated height landmarks, with a conservative full-box fallback."""
 import numpy as np
 import cv2
-from .geometry import Footpoint, ground_measurement, HeightLandmark, height_measurement
+from .geometry import Footpoint, ground_measurement, HeightLandmark, height_measurement, GroundMeasurement, backproject_z
 
 
 def _full_box_measurement(loc, obs, camera, uid, now_ns, max_age_s, voxels):
@@ -129,6 +129,70 @@ def _keypoint_measurement(loc, obs, camera, uid, now_ns, max_age_s, voxels):
     return m,dict(item,uv=item["raw_uv"],method=item["kind"]),diag
 
 
+def _width_measurement(loc, obs, camera, uid, now_ns, max_age_s, voxels):
+    """Cheap apparent-width range proxy; vertical clipping is allowed.
+
+    This is an uncertain estimate, not metric validation. Apparent width
+    changes with body orientation, arms, clothing and occlusion.
+    """
+    item=dict(kind="bbox_width_proxy", model="assumed_apparent_body_width",
+              height_validated=False)
+    diag=[item]
+    try:
+        if not loc.valid or not 0 <= (now_ns-loc.ref.capture_ns)/1e9 <= max_age_s:
+            raise ValueError("Stale or invalid camera evidence")
+        box=np.asarray(obs.get("bbox_xyxy"),float)
+        w,h=camera["image_size"]
+        if box.shape!=(4,) or not np.isfinite(box).all():
+            raise ValueError("Invalid person box")
+        x1,y1,x2,y2=box
+        # Width cannot be inferred from a horizontally truncated box.
+        if not (3<x1<x2<w-3 and 0<=y1<y2<=h and x2-x1>=24 and y2-y1>=24):
+            raise ValueError("Horizontal clipping or insufficient box size")
+        physical=float(camera.get("target_width_m",.45))
+        if not .25<=physical<=.8:
+            raise ValueError("Invalid apparent body width")
+        raw=np.array([(x1+x2)/2,(y1+y2)/2])
+        points=np.array([[x1,raw[1]],raw,[x2,raw[1]]],float)
+        left,uv,right=cv2.undistortPoints(points.reshape(-1,1,2),loc.K,
+                           np.asarray(camera["distortion"],float),P=loc.K).reshape(-1,2)
+        pixels=float(right[0]-left[0])
+        if pixels<24:
+            raise ValueError("Insufficient undistorted width")
+        depth=float(loc.K[0,0]*physical/pixels)
+        if not .20<=depth<=7.:
+            raise ValueError("Width range outside demo limits")
+        point=backproject_z(loc,uv,depth)
+        item.update(raw_uv=raw.tolist(),undistorted_uv=uv.tolist(),width_px=pixels,
+                    assumed_width_m=physical,optical_depth_m=depth,
+                    vertical_clipped=bool(y1<=3 or y2>=h-3),xy=point[:2].tolist())
+        if voxels.index([*point[:2],.20]) is None:
+            raise ValueError("Width projection outside estimated map")
+        # Propagate pixel, scale and assumed-pose uncertainty. Apparent-width
+        # variability is deliberately large; this is a low-cost proxy.
+        Kinv=np.linalg.inv(loc.K)
+        rot=loc.T_WC[:3,:3]
+        ray=rot@Kinv@np.r_[uv,1.]
+        pixel_sigma=float(camera["pixel_sigma"])
+        j_pixel=(depth*rot@Kinv[:,:2])[:2]
+        depth_sigma=depth*np.hypot(.12/physical, np.sqrt(2)*pixel_sigma/pixels)
+        delta=point-loc.T_WC[:3,3]
+        skew=np.array([[0,-delta[2],delta[1]],[delta[2],0,-delta[0]],[-delta[1],delta[0],0]])
+        j_pose=np.column_stack((np.eye(3),-skew))[:2]
+        pixel_cov=np.diag([pixel_sigma**2,max(pixel_sigma,.20*(y2-y1))**2])
+        R=j_pixel@pixel_cov@j_pixel.T+depth_sigma**2*np.outer(ray[:2],ray[:2])+j_pose@loc.pose_cov@j_pose.T+np.eye(2)*.35**2
+        R=(R+R.T)/2
+        major=float(np.sqrt(np.linalg.eigvalsh(R)[-1]))
+        item.update(covariance=R.tolist(),sigma_major_m=major)
+        if major>2.:
+            raise ValueError("Width projection too uncertain")
+        m=GroundMeasurement(loc.ref,uid,point[:2],R)
+        return m,dict(item,uv=raw.tolist(),method=item["kind"]),diag
+    except ValueError as exc:
+        item["rejected"]=str(exc)
+        return None,None,diag
+
+
 def choose_measurement(loc, obs, camera, uid, now_ns, max_age_s, voxels):
     if obs.get("identity_accepted") is not True:
         return None,None,[dict(rejected="Identity not approved")]
@@ -136,4 +200,7 @@ def choose_measurement(loc, obs, camera, uid, now_ns, max_age_s, voxels):
     if m is not None:
         return m,measurement,diag
     m,measurement,box_diag=_full_box_measurement(loc,obs,camera,uid,now_ns,max_age_s,voxels)
-    return m,measurement,diag+box_diag
+    if m is not None:
+        return m,measurement,diag+box_diag
+    m,measurement,width_diag=_width_measurement(loc,obs,camera,uid,now_ns,max_age_s,voxels)
+    return m,measurement,diag+box_diag+width_diag
