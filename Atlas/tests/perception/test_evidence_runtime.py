@@ -43,5 +43,7 @@ def test_missing_never_becomes_observation():
 
 def test_motion_invalidates_fixed_pose():
     s=runtime()
-    assert s.consume(event(1,1_000_000_000,stationary=False))["reason"]=="camera_pose_invalidated"
-    assert s.consume(event(2,2_000_000_000))["reason"]=="camera_pose_invalidated"
+    assert s.consume(event(1,1_000_000_000,stationary=False))["reason"]=="waiting_for_stationary_declaration"
+    s.consume(event(2,2_000_000_000))
+    assert s.consume(event(3,3_000_000_000,stationary=False))["reason"]=="camera_pose_invalidated"
+    assert s.consume(event(4,4_000_000_000))["reason"]=="camera_pose_invalidated"
