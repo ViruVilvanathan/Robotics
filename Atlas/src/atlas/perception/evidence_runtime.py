@@ -1,0 +1,166 @@
+"""Atlas consumer for Peekabot atlas_frame JSONL events.
+
+A surveyed stationary physical camera is required. No simulated pose or
+pixel prediction is used as physical evidence. Output is JSONL for inspection.
+"""
+import argparse
+import json
+import sys
+import time
+import numpy as np
+from .geometry import FrameRef, LocalizedCamera, Footpoint, ground_measurement
+from .belief import ConstantVelocity
+from .grid import VoxelMap, from_scene
+from .scene import SceneBundle
+from .planner import plan
+
+
+class EvidenceSession:
+    def __init__(self, scene, voxels, camera, *, mode="replay", max_age_s=1.,
+                 max_gap_s=1.5, robot_xy=None, robot_yaw=0.):
+        scene.require_metric()
+        if (scene.meta["map_id"] != voxels.map_id or
+                camera["map_id"] != voxels.map_id):
+            raise ValueError("Camera, scene and voxel map must agree")
+        if camera.get("pose_kind") != "surveyed_stationary_physical":
+            raise ValueError("Explicit surveyed physical camera pose required")
+        if mode not in ("live", "replay") or min(max_age_s, max_gap_s)<=0:
+            raise ValueError("Invalid runtime policy")
+        self.camera, self.voxels, self.mode = camera, voxels, mode
+        self.max_age_s, self.max_gap_s = max_age_s, max_gap_s
+        self.robot_xy, self.robot_yaw = robot_xy, robot_yaw
+        self.filter = ConstantVelocity()
+        self.belief = None
+        self.episode = None
+        self.last_frame = -1
+        self.last_ns = 0
+        self.pose_invalidated = False
+
+    def consume(self, event, now_ns=None):
+        if event.get("kind") != "atlas_frame":
+            return None
+        p = event["payload"]
+        if (event.get("schema") != "peekabot-episode/1" or
+                p.get("contract") != "atlas-frame/1" or
+                p["source_id"] != self.camera["source_id"] or
+                p["image_size"] != self.camera["image_size"]):
+            raise ValueError("Evidence contract/source/calibration mismatch")
+        if p["source_kind"] not in ("video", "webcam"):
+            raise ValueError("Unsupported source")
+        if self.mode == "live" and p["source_kind"] != "webcam":
+            raise ValueError("Recorded video cannot be live evidence")
+        episode = event["episode_id"]
+        if self.episode not in (None, episode):
+            raise ValueError("New episode requires a new session")
+        stamp = (int(p["motion_ns"])+1 if p["source_kind"] == "video"
+                 else event["t_capture_ns"])
+        fid = event["frame_id"]
+        if fid <= self.last_frame or stamp <= self.last_ns:
+            raise ValueError("Duplicate/reordered evidence")
+        self.episode, self.last_frame, self.last_ns = episode, fid, stamp
+        ref = FrameRef(episode, p["source_id"], fid, stamp,
+                       self.voxels.map_id, self.camera["calibration_id"])
+        uid = p["target_uid"]
+        if self.belief is not None and self.belief.target_uid != uid:
+            self.belief = None
+        if not p["stationary"]:
+            self.pose_invalidated = True
+        age_now = (time.perf_counter_ns() if now_ns is None else now_ns) if self.mode == "live" else stamp
+        reason = "no_identity_observation"
+        obs = p["observation"]
+        accepted = False
+        if self.pose_invalidated:
+            reason = "camera_pose_invalidated"
+            self.belief = None
+        elif not 0 <= (age_now-stamp)/1e9 <= self.max_age_s:
+            reason = "stale_or_future_frame"
+        elif uid and obs and obs.get("identity_accepted") is True:
+            if obs.get("feet_proxy_enabled") is not True:
+                reason = "footpoint_proxy_not_enabled_or_clipped"
+            elif obs.get("footpoint_kind") != "bbox_bottom_proxy":
+                reason = "unsupported_footpoint"
+            else:
+                import cv2
+                K = np.asarray(self.camera["K"], float)
+                D = np.asarray(self.camera["distortion"], float)
+                raw = np.asarray(obs["uv"], float).reshape(1,1,2)
+                uv = cv2.undistortPoints(raw,K,D,P=K).reshape(2)
+                loc = LocalizedCamera(ref,K,self.camera["T_WC"],
+                                      self.camera["pose_cov"],True)
+                foot = Footpoint(ref,uid,uv,
+                                 np.eye(2)*float(self.camera["pixel_sigma"])**2,
+                                 True,True)
+                try:
+                    m = ground_measurement(loc,foot,now_ns=age_now,
+                                           max_age_s=self.max_age_s)
+                    if self.belief is None or self.belief.gap_s > self.max_gap_s or (stamp-self.belief.last_observation_ns)/1e9 > self.max_gap_s:
+                        self.belief = self.filter.initialize(m)
+                        accepted = True
+                    else:
+                        update = self.filter.update(self.belief,m)
+                        self.belief,accepted = update.belief,update.accepted
+                    reason = "observed_proxy" if accepted else "innovation_rejected"
+                except ValueError as exc:
+                    reason = str(exc)
+        if self.belief is not None and self.belief.time_ns < stamp:
+            self.belief = self.filter.predict(self.belief,stamp)
+        out = dict(schema="atlas-belief/1",mode=self.mode,episode_id=episode,
+                   frame_id=fid,time_ns=stamp,map_id=self.voxels.map_id,
+                   target_uid=uid,reason=reason,measurement_accepted=accepted,
+                   camera_pose_kind=self.camera["pose_kind"],
+                   status="UNKNOWN",belief=None,candidates=[])
+        b = self.belief
+        if b is None or b.gap_s > self.max_gap_s:
+            return out
+        # Never show a stale frame as a current observed live belief.
+        if self.mode=="live" and not 0 <= (age_now-stamp)/1e9 <= self.max_age_s:
+            return out
+        radii,angle = b.ellipse()
+        out.update(status=b.status,belief=dict(mean=b.mean.tolist(),P=b.P.tolist(),
+                   gap_s=b.gap_s,observations=b.observation_count,
+                   ellipse95_m=radii.tolist(),angle_rad=angle))
+        if self.robot_xy is not None and b.status=="PREDICTED":
+            # Simulated pose only. Bound workload and remaining prediction horizon.
+            remaining=self.max_gap_s-b.gap_s
+            if remaining>0:
+                from dataclasses import asdict
+                candidates=plan(self.voxels,b,self.filter,robot_xy=self.robot_xy,
+                    robot_yaw=self.robot_yaw,max_arrival_s=remaining,
+                    max_candidates=32,samples=32)
+                out["candidates"]=[asdict(c) for c in candidates[:8]]
+                out["plan_execution"]="simulation_only"
+        return out
+
+
+def main():
+    parser=argparse.ArgumentParser(description=__doc__)
+    sub=parser.add_subparsers(dest="command",required=True)
+    grid=sub.add_parser("grid")
+    grid.add_argument("--scene",required=True)
+    grid.add_argument("--lower",nargs=3,type=float,required=True)
+    grid.add_argument("--upper",nargs=3,type=float,required=True)
+    grid.add_argument("--resolution",type=float,default=.15)
+    grid.add_argument("--output",required=True)
+    run=sub.add_parser("consume")
+    for key in ("scene","voxels","camera"):
+        run.add_argument("--"+key,required=True)
+    run.add_argument("--mode",choices=["live","replay"],default="replay")
+    run.add_argument("--robot-xy",nargs=2,type=float)
+    run.add_argument("--robot-yaw",type=float,default=0.)
+    args=parser.parse_args()
+    scene=SceneBundle.load(args.scene)
+    if args.command=="grid":
+        from_scene(scene,args.lower,args.upper,resolution=args.resolution).save(args.output)
+        return
+    with open(args.camera) as f:
+        camera=json.load(f)
+    runtime=EvidenceSession(scene,VoxelMap.load(args.voxels),camera,
+        mode=args.mode,robot_xy=args.robot_xy,robot_yaw=args.robot_yaw)
+    for line in sys.stdin:
+        out=runtime.consume(json.loads(line))
+        if out is not None:
+            print(json.dumps(out,allow_nan=False),flush=True)
+
+
+if __name__=="__main__":
+    main()
