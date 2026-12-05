@@ -143,3 +143,30 @@ def test_planning_grid_exact_and_occluder_unknown_blocks_attribution():
     v.state[8,10,:] = 0
     assert occluding_voxel(v, [1.1,2.1,1.2], [3.1,2.1]) is None
     assert planning_grid(v)["grid_id"] != g["grid_id"]
+
+
+def test_estimated_late_bound_pose_uses_demo_not_legacy_planner(monkeypatch):
+    pytest.importorskip("cv2")
+    base=runtime()
+    estimated="estimated_not_independently_validated"
+    scene=SimpleNamespace(meta=dict(schema="peekabot-external-scene/1",map_id="m",
+        metric_status=estimated,physical_safety_validated=False))
+    base.voxels.meta=dict(metric_status=estimated,demo_only=True,
+        physical_safety_validated=False,source_map_id="m")
+    camera=dict(base.camera,pose_kind="operator_assumed_stationary",metric_status=estimated,
+        physical_safety_validated=False,horizontal_fov_deg=75.,vertical_fov_deg=55.)
+    demo=EvidenceSession(scene,base.voxels,camera,estimated_demo=True)
+    assert demo.demo_search is None
+    def wrong_planner(*args,**kwargs):
+        pytest.fail("Estimated runtime must not invoke surveyed planner")
+    monkeypatch.setattr("atlas.perception.evidence_runtime.plan",wrong_planner)
+    demo.robot_xy=[0.,0.]
+    obs=dict(identity_accepted=True,feet_proxy_enabled=True,
+        footpoint_kind="bbox_bottom_proxy",uv=[320,240])
+    first=demo.consume(event(1,1_000_000_000,obs))
+    assert first["debug"]["search_initialized"]
+    later=demo.consume(event(2,1_200_000_000))
+    assert later["search_policy"]=="map_conditioned"
+    assert later["search_region"] is not None
+    assert later["plan_execution"]=="estimated_advisory"
+    assert "planning_diagnostics" in later
