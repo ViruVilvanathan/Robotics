@@ -35,6 +35,8 @@ class EvidenceSession:
         self.last_frame = -1
         self.last_ns = 0
         self.pose_invalidated = False
+        self.pose_started = False
+        self.last_plan_ns = None
 
     def consume(self, event, now_ns=None):
         if event.get("kind") != "atlas_frame":
@@ -63,7 +65,9 @@ class EvidenceSession:
         uid = p["target_uid"]
         if self.belief is not None and self.belief.target_uid != uid:
             self.belief = None
-        if not p["stationary"]:
+        if p["stationary"]:
+            self.pose_started = True
+        elif self.pose_started:
             self.pose_invalidated = True
         age_now = (time.perf_counter_ns() if now_ns is None else now_ns) if self.mode == "live" else stamp
         reason = "no_identity_observation"
@@ -72,6 +76,8 @@ class EvidenceSession:
         if self.pose_invalidated:
             reason = "camera_pose_invalidated"
             self.belief = None
+        elif not self.pose_started:
+            reason = "waiting_for_stationary_declaration"
         elif not 0 <= (age_now-stamp)/1e9 <= self.max_age_s:
             reason = "stale_or_future_frame"
         elif uid and obs and obs.get("identity_accepted") is True:
@@ -119,7 +125,9 @@ class EvidenceSession:
         out.update(status=b.status,belief=dict(mean=b.mean.tolist(),P=b.P.tolist(),
                    gap_s=b.gap_s,observations=b.observation_count,
                    ellipse95_m=radii.tolist(),angle_rad=angle))
-        if self.robot_xy is not None and b.status=="PREDICTED":
+        if (self.robot_xy is not None and b.status=="PREDICTED" and
+                (self.last_plan_ns is None or stamp-self.last_plan_ns>=500_000_000)):
+            self.last_plan_ns = stamp
             # Simulated pose only. Bound workload and remaining prediction horizon.
             remaining=self.max_gap_s-b.gap_s
             if remaining>0:
