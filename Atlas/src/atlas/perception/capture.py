@@ -36,6 +36,20 @@ def sha256(path):
     return h.hexdigest()
 
 
+def publish_dashboard_preview(folder, bgr):
+    """Publish a bounded JPEG atomically; no effect on accepted keyframes."""
+    import cv2
+    h, w = bgr.shape[:2]
+    scale = min(1., 960 / max(h, w))
+    image = cv2.resize(bgr, (max(1, round(w*scale)), max(1, round(h*scale))),
+                       interpolation=cv2.INTER_AREA) if scale < 1 else bgr
+    ok, data = cv2.imencode(".jpg", image, [cv2.IMWRITE_JPEG_QUALITY, 78])
+    if ok:
+        tmp = folder / "live.jpg.tmp"
+        tmp.write_bytes(data.tobytes())
+        tmp.replace(folder / "live.jpg")
+
+
 def collect(args):
     import cv2
     c = None
@@ -58,6 +72,7 @@ def collect(args):
     rejected = Counter()
     frame_index = -1
     start = time.monotonic()
+    last_dashboard_preview = -float('inf')
     reason = "capture_limit"
     image_shape = (c["height"], c["width"]) if c is not None else None
     try:
@@ -78,6 +93,15 @@ def collect(args):
                 image_shape = bgr.shape[:2]
             if bgr.shape[:2] != image_shape:
                 raise ValueError("Capture resolution differs from the scan resolution")
+            # This optional display-only stream never participates in capture decisions.
+            now = time.monotonic()
+            if getattr(args, "dashboard_preview", False) and now - last_dashboard_preview >= .20:
+                try:
+                    publish_dashboard_preview(folder, bgr)
+                except (OSError, cv2.error):
+                    # Preview failure must not invalidate evidence acquisition.
+                    pass
+                last_dashboard_preview = now
             # Persist raw frames. Use measured intrinsics for selection when available.
             selection_frame = cv2.undistort(bgr, K, D) if c is not None else bgr
             gray = cv2.cvtColor(selection_frame, cv2.COLOR_BGR2GRAY)
@@ -152,6 +176,7 @@ def main():
     p.add_argument("--min-blur", type=float, default=80)
     p.add_argument("--min-displacement", type=float, default=18)
     p.add_argument("--preview", action="store_true")
+    p.add_argument("--dashboard-preview", action="store_true", help="Publish a local bounded live JPEG")
     p.add_argument("--static-room", action="store_true", required=True,
                    help="Confirm empty room; dynamic-object filtering is not implemented")
     collect(p.parse_args())
