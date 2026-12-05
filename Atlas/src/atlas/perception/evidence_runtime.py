@@ -53,6 +53,11 @@ class EvidenceSession:
         self.prediction_horizon_s = prediction_horizon_s
         self.robot_xy, self.robot_yaw = robot_xy, robot_yaw
         self.filter = ConstantVelocity()
+        self.demo_search = None
+        self.last_observed = None
+        if self.estimated_demo:
+            from .demo_search import DemoSearch
+            self.demo_search = DemoSearch(voxels, camera) if robot_xy is not None else None
         self.belief = None
         self.episode = None
         self.last_frame = -1
@@ -128,6 +133,8 @@ class EvidenceSession:
         reason = "no_identity_observation"
         obs = p["observation"]
         accepted = False
+        measurement = None
+        innovation_sq = None
         if self.pose_invalidated:
             reason = "camera_pose_invalidated"
             self.belief = None
@@ -158,15 +165,21 @@ class EvidenceSession:
                                            model_sigma_m=.35 if self.estimated_demo else .05)
                     if self.estimated_demo and self.voxels.index([*m.xy, .20]) is None:
                         raise ValueError("Estimated footpoint outside demo map")
+                    measurement = dict(xy=m.xy.tolist(), covariance=m.R.tolist(), uv=uv.tolist())
                     if self.belief is None:
                         self.belief = self.filter.initialize(m)
                         accepted = True
                     else:
                         update = self.filter.update(self.belief,m)
                         self.belief,accepted = update.belief,update.accepted
+                        innovation_sq = update.mahalanobis_sq
                     reason = "observed_proxy" if accepted else "innovation_rejected"
                 except ValueError as exc:
                     reason = str(exc)
+        if accepted:
+            self.last_observed = self.belief
+        elif self.belief is None:
+            self.last_observed = None
         if self.belief is not None and self.belief.time_ns < stamp:
             self.belief = self.filter.predict(self.belief,stamp)
         out = dict(schema="atlas-belief/1",mode=self.mode,episode_id=episode,
@@ -176,6 +189,9 @@ class EvidenceSession:
                    status="UNKNOWN",belief=None,candidates=[],
                    estimated_demo=self.estimated_demo, planning_grid_id=self.planning_grid_id,
                    physical_safety_validated=False)
+        if self.estimated_demo:
+            out["ground_measurement"] = measurement
+            out["innovation_mahalanobis_sq"] = innovation_sq
         b = self.belief
         if b is None:
             return out
@@ -200,7 +216,9 @@ class EvidenceSession:
         if b.status == "PREDICTED":
             out["prediction_phase"] = ("short_term" if b.gap_s <= self.prediction_horizon_s
                                        else "search_only")
-            if self.estimated_demo:
+            if self.estimated_demo and self.demo_search is not None and self.last_observed is not None:
+                out["search_region"] = self.demo_search.region(self.last_observed,self.filter,stamp)
+            elif self.estimated_demo:
                 try:
                     out["occluder"] = occluding_voxel(self.voxels,
                         np.asarray(self.camera["T_WC"])[:3,3], b.mean[:2])
@@ -211,7 +229,13 @@ class EvidenceSession:
             self.last_plan_ns = stamp
             # Simulated pose only. Bound workload and remaining prediction horizon.
             remaining=(deadline_ns-age_now)/1e9
-            if remaining>0:
+            if remaining>0 and self.demo_search is not None and self.last_observed is not None:
+                out["candidates"],out["occluder"],out["planning_reason"] = self.demo_search.plan(
+                    self.last_observed,self.filter,age_now,self.robot_xy,self.robot_yaw)
+                out["plan_time_ns"] = stamp
+                out["plan_execution"] = "estimated_advisory"
+                out["plan_valid_until_ns"] = min(deadline_ns, stamp+1_500_000_000)
+            elif remaining>0:
                 from dataclasses import asdict
                 # Arrival predictions include elapsed capture/processing delay.
                 planning_belief = self.filter.predict(b, age_now)
