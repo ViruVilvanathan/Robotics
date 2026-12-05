@@ -12,7 +12,7 @@ SHORT_S = 1.5
 SEARCH_DIFFUSION = .25  # m^2/s after constant-velocity horizon; provisional
 TARGET_SPEED_M_S = 2.0
 ARRIVAL_BUDGET_S = 6.
-SPEED_M_S = .6
+SPEED_M_S = 1.2  # advisory walking-speed camera, not physical control
 TURN_RAD_S = 1.5
 VIEW_SPACING_M = .30
 MAX_VIEWS = 24
@@ -71,11 +71,14 @@ class DemoSearch:
         z1 = int(np.floor((.45-voxels.origin[2])/self.r))
         if not 0 <= z0 <= z1 < voxels.state.shape[2]:
             raise ValueError("Target support height outside map")
-        # Person support has no robot footprint inflation. Unknown stays unknown.
-        self.floor = (voxels.state[:,:,z0:z1+1] == 1).all(axis=2)
+        # Shared conservative walkable space for the target and camera in this demo.
+        self.clear = traversability(voxels)
+        self.floor = self.clear
         self.cells = np.argwhere(self.floor)
         self.xy = self.origin+(self.cells+.5)*self.r
-        self.clear = traversability(voxels)
+        self.anchor_diagnostics = {}
+        self.route_diagnostics = {}
+        self.plan_diagnostics = {}
         self.anchor_key = None
         self.distances = None
         self.pose_key = None
@@ -106,11 +109,17 @@ class DemoSearch:
             # Retain uncertainty about the estimated anchor; don't teleport across walls.
             i = int(np.argmin(distances))
             slack = max(.35, min(1., float(anchor.ellipse()[0][0])))
+            self.anchor_diagnostics = dict(anchor_xy=anchor.mean[:2].tolist(),
+                anchor_velocity_xy=anchor.mean[2:].tolist(), nearest_cell=self.cells[i].tolist(),
+                nearest_xy=self.xy[i].tolist(), snap_distance_m=float(distances[i]),
+                snap_limit_m=slack, shared_clear_cells=len(self.cells))
             if distances[i] > slack:
                 self.distances = None
+                self.anchor_diagnostics["reason"]="anchor too far from shared walkable space"
             else:
                 d, _ = paths_from(self.floor, tuple(self.cells[i]))
                 self.distances = np.array([d.get(tuple(c), np.inf)*self.r for c in self.cells])
+                self.anchor_diagnostics["connected_cells"]=len(d)
             self.anchor_key = key
         if self.distances is None:
             return None
@@ -152,11 +161,15 @@ class DemoSearch:
         if key == self.pose_key:
             return self.routes
         self.pose_key, self.routes = key, []
+        self.route_diagnostics = dict(camera_xy=list(robot_xy),yaw_rad=float(yaw),
+            speed_m_s=SPEED_M_S,turn_rad_s=TURN_RAD_S,arrival_budget_s=ARRIVAL_BUDGET_S,
+            shared_clear_cells=int(self.clear.sum()))
         start3 = self.voxels.index([*robot_xy,.2])
         if start3 is None:
             return []
         start = start3[:2]
         dist, prev = paths_from(self.clear,start)
+        self.route_diagnostics.update(start_cell=list(start),connected_cells=len(dist))
         if not dist:
             return []
         # Coarse physical spacing, not nearest N cells of a high-resolution grid.
@@ -187,6 +200,9 @@ class DemoSearch:
             if near not in selected and len(selected)<MAX_VIEWS:
                 selected.append(near)
         self.routes.extend(routes[c] for c in selected)
+        self.route_diagnostics.update(within_distance_budget=len(reachable),sampled_cells=len(pool),
+            feasible_routes=len(routes),selected_routes=len(self.routes),
+            max_selected_length_m=max(r[1] for r in self.routes))
         return self.routes
 
     def _sample(self, anchor, filter_, stamp):
@@ -197,21 +213,45 @@ class DemoSearch:
         idx = np.searchsorted(np.cumsum(p),(np.arange(SAMPLES)+.5)/SAMPLES)
         return self.xy[np.minimum(idx,len(p)-1)]
 
-    def _visibility(self, position, yaw, targets):
+    def _visibility(self, position, yaw, targets, *, diagnostics=False):
         camera = np.r_[position,self.camera_xyz[2]]
         delta = targets-camera[:2]
         horizontal = np.linalg.norm(delta,axis=1)
         dz = 1.2-camera[2]
         angles = np.arctan2(delta[:,1],delta[:,0])
-        eligible = (horizontal>1e-6)&(np.hypot(horizontal,dz)<=7.)&(np.abs(wrap(angles-yaw))<=self.hfov)&(np.abs(np.arctan2(dz,horizontal)-self.pitch)<=self.vfov)
+        in_range = (horizontal>1e-6)&(np.hypot(horizontal,dz)<=7.)
+        in_horizontal = np.abs(wrap(angles-yaw))<=self.hfov
+        in_vertical = np.abs(np.arctan2(dz,horizontal)-self.pitch)<=self.vfov
+        eligible = in_range&in_horizontal&in_vertical
         visible = np.zeros(len(targets),bool)
+        counts=Counter(out_of_range=int((~in_range).sum()),
+            outside_horizontal_fov=int((in_range&~in_horizontal).sum()),
+            outside_vertical_fov=int((in_range&in_horizontal&~in_vertical).sum()))
+        # Vectorized ray sampling, identical quarter-voxel policy to VoxelMap.visible.
         for i in np.flatnonzero(eligible):
-            visible[i] = self.voxels.visible(camera,[*targets[i],1.2])
-        return visible
+            target=np.r_[targets[i],1.2]
+            n=max(1,int(np.ceil(np.linalg.norm(target-camera)/(self.r*.25))))
+            if n>20000:
+                raise ValueError("Ray exceeds bounded traversal budget")
+            ray=camera+(target-camera)*(np.arange(n+1,dtype=float)/n)[:,None]
+            idx=np.floor((ray-self.voxels.origin)/self.r).astype(np.intp)
+            inside=((idx>=0)&(idx<self.voxels.state.shape)).all(axis=1)
+            states=np.full(n+1,-1,dtype=np.int8)
+            states[inside]=self.voxels.state[tuple(idx[inside].T)]
+            failures=np.flatnonzero(states!=1)
+            visible[i]=len(failures)==0
+            if diagnostics:
+                kind="visible" if visible[i] else {-1:"ray_outside_map",0:"ray_unknown",2:"ray_occupied"}[int(states[failures[0]])]
+                counts[kind]+=1
+        return (visible,dict(counts)) if diagnostics else visible
 
     def plan(self, anchor, filter_, now_ns, robot_xy, yaw):
         routes = self._routes(robot_xy,yaw)
         initial = self._sample(anchor,filter_,now_ns)
+        self.plan_diagnostics=dict(routes=dict(self.route_diagnostics),
+            anchor=dict(self.anchor_diagnostics),current_sample_xy=initial.tolist(),
+            sample_count=SAMPLES, target_speed_bound_m_s=TARGET_SPEED_M_S,
+            evaluated=[], rejected_arrival=0, rejected_no_samples=0, forecast_samples={})
         if len(initial)==0 or not routes:
             return [], None, "No supported target region or reachable camera pose"
         # Blocker is a hypothesis aggregated across target samples, not proof.
@@ -224,6 +264,7 @@ class DemoSearch:
                 hits[key]+=1
                 hit_data[key]=hit
         blocker = None
+        self.plan_diagnostics["blocker_counts"]=[dict(index=list(k),count=n) for k,n in hits.most_common()]
         if hits:
             key,count=hits.most_common(1)[0]
             blocker=dict(hit_data[key],sample_fraction=count/len(initial))
@@ -240,27 +281,37 @@ class DemoSearch:
             for h in headings:
                 arrival=transit+abs(wrap(h-heading))/TURN_RAD_S
                 if arrival>ARRIVAL_BUDGET_S:
+                    self.plan_diagnostics["rejected_arrival"]+=1
                     continue
                 # Shared future samples for baseline and candidate; round UP to a
                 # half-second for bounded computation and conservative timing.
                 bucket=int(np.ceil(arrival*2))
                 if bucket not in sample_cache:
                     targets=self._sample(anchor,filter_,now_ns+int(bucket*.5*1e9))
-                    sample_cache[bucket]=(targets,self._visibility(robot_xy,yaw,targets) if len(targets) else np.zeros(0,bool))
+                    base,base_counts=self._visibility(robot_xy,yaw,targets,diagnostics=True) if len(targets) else (np.zeros(0,bool),{})
+                    sample_cache[bucket]=(targets,base)
+                    self.plan_diagnostics["forecast_samples"][str(bucket)]=dict(offset_s=bucket*.5,
+                        xy=targets.tolist(),baseline_ray_counts=base_counts)
                 targets,base=sample_cache[bucket]
                 if len(targets)==0:
+                    self.plan_diagnostics["rejected_no_samples"]+=1
                     continue
-                new=self._visibility(position,h,targets)
+                new,counts=self._visibility(position,h,targets,diagnostics=True)
                 visible=float(new.mean())
                 baseline=float(base.mean())
                 gain=visible-baseline
                 score=gain-.025*arrival
-                if score<=0 or gain<1/SAMPLES:
-                    continue
-                candidates.append(dict(xy=position.tolist(),yaw_rad=h,path_xy=route.tolist(),
+                accepted=score>0 and gain>=1/SAMPLES
+                candidate=dict(xy=position.tolist(),yaw_rad=h,path_xy=route.tolist(),
                     length_m=length,arrival_s=arrival,visible_fraction=visible,
                     recovery_proxy=visible,baseline_visible_fraction=baseline,
                     visibility_gain=gain,newly_visible_fraction=float((new&~base).mean()),
-                    score=score, action="rotate" if length<1e-6 else "translate"))
+                    score=score, action="rotate" if length<1e-6 else "translate")
+                self.plan_diagnostics["evaluated"].append(dict(candidate,
+                    accepted=accepted, forecast_bucket=bucket, ray_counts=counts,
+                    reason="positive_gain" if accepted else "insufficient_gain_or_travel_cost"))
+                if accepted:
+                    candidates.append(candidate)
         candidates.sort(key=lambda c:(-c["score"],c["arrival_s"],c["length_m"]))
+        self.plan_diagnostics["accepted_count"]=len(candidates)
         return candidates[:8], blocker, "Positive visibility gain" if candidates else "No viewpoint improves estimated visibility"

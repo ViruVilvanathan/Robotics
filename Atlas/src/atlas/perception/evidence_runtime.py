@@ -101,6 +101,13 @@ class EvidenceSession:
         if event.get("kind") != "atlas_frame":
             return None
         p = event["payload"]
+        started_ns=time.perf_counter_ns()
+        # A worker can receive the configured camera position after construction.
+        # Never fall back to the surveyed planner merely because CLI XY was absent.
+        if self.estimated_demo and self.demo_search is None and self.robot_xy is not None:
+            from .demo_search import DemoSearch
+            self.demo_search=DemoSearch(self.voxels,self.camera)
+            self.demo_search._routes(self.robot_xy,self.robot_yaw)
         if (event.get("schema") != "peekabot-episode/1" or
                 p.get("contract") != "atlas-frame/1" or
                 p["source_id"] != self.camera["source_id"] or
@@ -165,9 +172,13 @@ class EvidenceSession:
                                            max_age_s=self.max_age_s,
                                            floor_sigma_m=.10 if self.estimated_demo else .03,
                                            model_sigma_m=.35 if self.estimated_demo else .05)
-                    if self.estimated_demo and self.voxels.index([*m.xy, .20]) is None:
-                        raise ValueError("Estimated footpoint outside demo map")
                     measurement = dict(xy=m.xy.tolist(), covariance=m.R.tolist(), uv=uv.tolist())
+                    if self.estimated_demo:
+                        idx=self.voxels.index([*m.xy,.20])
+                        measurement["map_index"]=list(idx) if idx is not None else None
+                        measurement["shared_walkable"]=bool(self.demo_search.clear[idx[:2]]) if idx is not None and self.demo_search is not None else None
+                        if idx is None:
+                            raise ValueError("Estimated footpoint outside demo map")
                     if self.belief is None:
                         self.belief = self.filter.initialize(m)
                         accepted = True
@@ -194,6 +205,12 @@ class EvidenceSession:
         if self.estimated_demo:
             out["ground_measurement"] = measurement
             out["innovation_mahalanobis_sq"] = innovation_sq
+            out["debug"] = dict(search_initialized=self.demo_search is not None,
+                capture_age_ms=(age_now-stamp)/1e6, calibration_id=self.camera["calibration_id"],
+                stationary=p["stationary"], frame_observation=obs,
+                robot_xy=list(self.robot_xy) if self.robot_xy is not None else None,
+                robot_yaw=float(self.robot_yaw),filter_q=self.filter.q,
+                before_prediction_ms=(time.perf_counter_ns()-started_ns)/1e6)
         b = self.belief
         if b is None:
             return out
@@ -221,6 +238,7 @@ class EvidenceSession:
             if self.estimated_demo and self.demo_search is not None and self.last_observed is not None:
                 out["search_policy"] = "map_conditioned"
                 out["search_region"] = self.demo_search.region(self.last_observed,self.filter,stamp)
+                out["debug"]["anchor"]=self.demo_search.anchor_diagnostics
             elif self.estimated_demo:
                 try:
                     out["occluder"] = occluding_voxel(self.voxels,
@@ -233,6 +251,7 @@ class EvidenceSession:
             # Simulated pose only. Bound workload and remaining prediction horizon.
             remaining=(deadline_ns-age_now)/1e9
             if remaining>0 and self.demo_search is not None and self.last_observed is not None:
+                plan_started=time.perf_counter_ns()
                 try:
                     out["candidates"],out["occluder"],out["planning_reason"] = self.demo_search.plan(
                         self.last_observed,self.filter,age_now,self.robot_xy,self.robot_yaw)
@@ -240,8 +259,10 @@ class EvidenceSession:
                     out["planning_reason"] = str(exc)
                 out["plan_time_ns"] = stamp
                 out["plan_execution"] = "estimated_advisory"
+                out["planning_diagnostics"]=self.demo_search.plan_diagnostics
+                out["debug"]["plan_ms"]=(time.perf_counter_ns()-plan_started)/1e6
                 out["plan_valid_until_ns"] = min(deadline_ns, stamp+1_500_000_000)
-            elif remaining>0:
+            elif remaining>0 and not self.estimated_demo:
                 from dataclasses import asdict
                 # Arrival predictions include elapsed capture/processing delay.
                 planning_belief = self.filter.predict(b, age_now)

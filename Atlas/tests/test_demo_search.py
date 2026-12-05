@@ -35,3 +35,19 @@ def test_search_is_map_bounded_and_disconnected():
         assert c["visibility_gain"]>0
         assert c["arrival_s"]<=6
         assert np.allclose(c["path_xy"][0],[.5,.5])
+
+
+def test_shared_walkable_support_and_ray_diagnostics():
+    state=np.ones((30,30,20),dtype=np.uint8)
+    state[15,:,:]=2
+    vm=VoxelMap("m",np.zeros(3),.1,state,{})
+    camera={"T_WC":[[0,0,1,.5],[-1,0,0,.5],[0,-1,0,1.],[0,0,0,1]],
+            "horizontal_fov_deg":75,"vertical_fov_deg":55}
+    search=DemoSearch(vm,camera)
+    assert np.array_equal(search.floor,search.clear)
+    targets=np.array([[1.,.5],[2.,.5],[.5,2.],[0.,0.]])
+    visible,counts=search._visibility([.5,.5],0,targets,diagnostics=True)
+    assert sum(counts.values())==len(targets)
+    assert visible[0]==vm.visible([.5,.5,1.],[1.,.5,1.2])
+    assert not visible[1]
+    assert counts["ray_occupied"]>=1
