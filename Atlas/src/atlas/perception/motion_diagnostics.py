@@ -24,6 +24,8 @@ class MotionDiagnostics:
         self.pending=deque(maxlen=64)
         self.errors={h:deque(maxlen=40) for h in HORIZONS}
         self.first_errors={h:[] for h in HORIZONS}
+        self.later_errors={h:deque(maxlen=40) for h in HORIZONS}
+        self.stationary_errors={h:deque(maxlen=40) for h in HORIZONS}
         self.last_comparisons={}
         self.segments=deque(maxlen=8)
 
@@ -60,8 +62,11 @@ class MotionDiagnostics:
                     error_m=distance,stationary_error_m=stationary_error,
                     time_offset_ms=(stamp-due)/1e6,measurement_method=raw.get("method"))
                 self.errors[h].append(distance)
+                self.stationary_errors[h].append(stationary_error)
                 if len(self.first_errors[h])<10:
                     self.first_errors[h].append(distance)
+                else:
+                    self.later_errors[h].append(distance)
                 self.last_comparisons[h]=comparison
                 comparisons.append(comparison)
             self.pending=remain
@@ -84,8 +89,12 @@ class MotionDiagnostics:
         for h,errors in self.errors.items():
             first=self.first_errors[h]
             if errors:
+                later=self.later_errors[h]
+                baseline=self.stationary_errors[h]
                 metrics[str(h)]=dict(samples=len(errors),mean_error_m=sum(errors)/len(errors),
-                    first_mean_error_m=sum(first)/len(first),first_samples=len(first))
+                    first_mean_error_m=sum(first)/len(first),first_samples=len(first),
+                    later_mean_error_m=sum(later)/len(later) if later else None,later_samples=len(later),
+                    stationary_mean_error_m=sum(baseline)/len(baseline))
         return dict(schema="atlas-motion-diagnostics/1",observed=observed,
             position_xy=posterior.mean[:2].tolist() if observed else None,
             measurement_xy=raw["xy"] if observed and raw else None,
