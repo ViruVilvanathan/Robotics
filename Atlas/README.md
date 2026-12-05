@@ -6,7 +6,7 @@ Atlas is a personal Python robotics platform exploring the connection between mi
 
 ![Atlas architecture](../portfolio-assets/atlas-architecture.svg)
 
-The supervisory modules and the navigation simulation are implemented separately. The simulation does not currently route its motion commands through the mission/safety manager.
+The legacy single-robot navigation simulation is separate from the mission/safety manager. The experimental multi-robot simulator uses its own per-agent MachineManager and safety gate; see the [simulator guide](docs/SIMULATOR.md).
 
 | Module | Responsibility |
 | --- | --- |
@@ -77,3 +77,7 @@ The next engineering milestone is to connect the mission and safety supervisor t
 [Peekabot](../case-studies/peekabot.md) is related recovery and planning work in a separate team project, not a verified end-to-end Atlas integration.
 
 [Return to portfolio](../README.md)
+
+## Experimental multi-robot simulator
+
+The existing single-robot demo remains available. See the [simulator guide](docs/SIMULATOR.md) for CLI, web viewer, and simulation limitations. This is not physical motion or reconstructed-scene validation.
