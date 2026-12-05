@@ -1,7 +1,8 @@
 """Atlas consumer for Peekabot atlas_frame JSONL events.
 
-A surveyed stationary physical camera is required. No simulated pose or
-pixel prediction is used as physical evidence. Output is JSONL for inspection.
+Surveyed operation is the default. Explicit opt-in estimated demo operation
+uses an operator-declared stationary pose and an unvalidated occupancy map.
+No simulated pose or pixel prediction is used as an observed footpoint.
 """
 import argparse
 import json
@@ -18,12 +19,27 @@ from .planner import plan
 class EvidenceSession:
     def __init__(self, scene, voxels, camera, *, mode="replay", max_age_s=1.,
                  max_gap_s=1.5, robot_xy=None, robot_yaw=0.,
-                 prediction_horizon_s=None):
-        scene.require_metric()
+                 prediction_horizon_s=None, estimated_demo=False):
+        self.estimated_demo = estimated_demo is True
+        if self.estimated_demo:
+            estimated = "estimated_not_independently_validated"
+            if (scene.meta.get("schema") != "peekabot-external-scene/1" or
+                    scene.meta.get("metric_status") != estimated or
+                    scene.meta.get("physical_safety_validated") is not False or
+                    voxels.meta.get("metric_status") != estimated or
+                    voxels.meta.get("demo_only") is not True or
+                    voxels.meta.get("physical_safety_validated") is not False or
+                    voxels.meta.get("source_map_id") != voxels.map_id or
+                    camera.get("pose_kind") != "operator_assumed_stationary" or
+                    camera.get("metric_status") != estimated or
+                    camera.get("physical_safety_validated") is not False):
+                raise ValueError("Explicit estimated demo provenance required")
+        else:
+            scene.require_metric()
         if (scene.meta["map_id"] != voxels.map_id or
                 camera["map_id"] != voxels.map_id):
             raise ValueError("Camera, scene and voxel map must agree")
-        if camera.get("pose_kind") != "surveyed_stationary_physical":
+        if not self.estimated_demo and camera.get("pose_kind") != "surveyed_stationary_physical":
             raise ValueError("Explicit surveyed physical camera pose required")
         if prediction_horizon_s is None:
             prediction_horizon_s = min(1.5, max_gap_s)
@@ -48,7 +64,7 @@ class EvidenceSession:
     def checkpoint(self):
         """Persist only a live posterior backed by a physical observation."""
         belief = self.belief
-        if self.mode != "live" or belief is None or belief.status != "OBSERVED":
+        if self.estimated_demo or self.mode != "live" or belief is None or belief.status != "OBSERVED":
             raise ValueError("A current observed live belief is required")
         return dict(schema="atlas-belief-checkpoint/1", map_id=belief.map_id,
                     source_id=self.camera["source_id"], calibration_id=self.camera["calibration_id"],
@@ -58,7 +74,7 @@ class EvidenceSession:
 
     def restore_checkpoint(self, checkpoint):
         """Resume the same physical source after independently relocalizing it."""
-        if (self.mode != "live" or self.last_frame != -1 or
+        if (self.estimated_demo or self.mode != "live" or self.last_frame != -1 or
                 checkpoint.get("schema") != "atlas-belief-checkpoint/1" or
                 checkpoint.get("map_id") != self.voxels.map_id or
                 checkpoint.get("source_id") != self.camera["source_id"] or
@@ -136,7 +152,11 @@ class EvidenceSession:
                                  True,True)
                 try:
                     m = ground_measurement(loc,foot,now_ns=age_now,
-                                           max_age_s=self.max_age_s)
+                                           max_age_s=self.max_age_s,
+                                           floor_sigma_m=.10 if self.estimated_demo else .03,
+                                           model_sigma_m=.35 if self.estimated_demo else .05)
+                    if self.estimated_demo and self.voxels.index([*m.xy, .20]) is None:
+                        raise ValueError("Estimated footpoint outside demo map")
                     if self.belief is None:
                         self.belief = self.filter.initialize(m)
                         accepted = True
@@ -152,7 +172,9 @@ class EvidenceSession:
                    frame_id=fid,time_ns=stamp,map_id=self.voxels.map_id,
                    target_uid=uid,reason=reason,measurement_accepted=accepted,
                    camera_pose_kind=self.camera["pose_kind"],
-                   status="UNKNOWN",belief=None,candidates=[])
+                   status="UNKNOWN",belief=None,candidates=[],
+                   estimated_demo=self.estimated_demo,
+                   physical_safety_validated=False)
         b = self.belief
         if b is None:
             return out
@@ -186,9 +208,22 @@ class EvidenceSession:
                 from dataclasses import asdict
                 # Arrival predictions include elapsed capture/processing delay.
                 planning_belief = self.filter.predict(b, age_now)
-                candidates=plan(self.voxels,planning_belief,self.filter,robot_xy=self.robot_xy,
-                    robot_yaw=self.robot_yaw,max_arrival_s=remaining,
-                    max_candidates=32,samples=32)
+                # The default robot policy stays unchanged. Demo proposals are
+                # advisory only and use the declared camera height/FOV.
+                extra = {}
+                if self.estimated_demo:
+                    extra = dict(camera_height=float(self.camera["T_WC"][2][3]),
+                                 horizontal_fov_deg=float(self.camera["horizontal_fov_deg"]),
+                                 vertical_fov_deg=float(self.camera["vertical_fov_deg"]))
+                try:
+                    candidates=plan(self.voxels,planning_belief,self.filter,robot_xy=self.robot_xy,
+                        robot_yaw=self.robot_yaw,max_arrival_s=remaining,
+                        max_candidates=32,samples=32,**extra)
+                except ValueError as exc:
+                    if not self.estimated_demo:
+                        raise
+                    out["planning_reason"] = str(exc)
+                    candidates = []
                 out["candidates"]=[asdict(c) for c in candidates if c.score > 0][:8]
                 out["plan_execution"]="simulation_only"
                 out["plan_time_ns"] = stamp

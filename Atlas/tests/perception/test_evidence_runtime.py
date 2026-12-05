@@ -97,3 +97,33 @@ def test_extended_search_is_distinct_from_short_forecast(monkeypatch):
     expired = s.consume(event(3, 6_100_000_000), now_ns=6_100_000_000)
     assert expired["status"] == "UNKNOWN"
     assert expired["candidates"] == []
+
+
+def test_explicit_estimated_demo_preserves_default_gate_and_identity():
+    pytest.importorskip("cv2")
+    base = runtime()
+    estimated = "estimated_not_independently_validated"
+    meta = dict(schema="peekabot-external-scene/1", map_id="m",
+                metric_status=estimated, physical_safety_validated=False)
+    def reject_metric():
+        raise ValueError("not metric")
+    scene = SimpleNamespace(meta=meta, require_metric=reject_metric)
+    base.voxels.meta = dict(metric_status=estimated, demo_only=True,
+                            physical_safety_validated=False, source_map_id="m")
+    camera = dict(base.camera, pose_kind="operator_assumed_stationary",
+                  metric_status=estimated, physical_safety_validated=False)
+    with pytest.raises(ValueError, match="not metric"):
+        EvidenceSession(scene, base.voxels, camera)
+    with pytest.raises(ValueError, match="provenance"):
+        EvidenceSession(scene, base.voxels, dict(camera, pose_kind="simulated"),
+                        estimated_demo=True)
+    demo = EvidenceSession(scene, base.voxels, camera, estimated_demo=True)
+    obs = dict(identity_accepted=True, feet_proxy_enabled=True,
+               footpoint_kind="bbox_bottom_proxy", uv=[320,240])
+    first = demo.consume(event(1,1_000_000_000,obs))
+    assert first["status"] == "OBSERVED" and first["estimated_demo"]
+    assert first["camera_pose_kind"] == "operator_assumed_stationary"
+    assert first["physical_safety_validated"] is False
+    assert demo.consume(event(2,1_200_000_000))["status"] == "PREDICTED"
+    assert demo.consume(event(3,1_400_000_000,stationary=False))["status"] == "UNKNOWN"
+    assert demo.consume(event(4,1_600_000_000,obs))["status"] == "UNKNOWN"
