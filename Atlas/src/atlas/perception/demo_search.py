@@ -17,6 +17,8 @@ TURN_RAD_S = 1.5
 VIEW_SPACING_M = .30
 MAX_VIEWS = 24
 SAMPLES = 32
+START_RESOLVE_M = .10  # small demo placement discrepancy; never bridge occupied/unknown
+BODY_HEIGHT_FRACTIONS = (.20,.40,.60,.80,.95)
 
 
 def compress_route(route):
@@ -85,6 +87,9 @@ class DemoSearch:
         self.routes = []
         self.camera_xyz = np.asarray(camera["T_WC"], float)[:3,3]
         self.visibility_height = .815*float(camera["target_height_m"]) if "target_height_m" in camera else 1.2
+        # Legacy unconfigured demos retain their single-height policy.
+        self.visibility_heights = (np.asarray(BODY_HEIGHT_FRACTIONS)*float(camera["target_height_m"])
+                                   if "target_height_m" in camera else np.array([self.visibility_height]))
         forward = np.asarray(camera["T_WC"], float)[:3,2]
         self.pitch = float(np.arctan2(forward[2], np.linalg.norm(forward[:2])))
         self.hfov = np.deg2rad(float(camera["horizontal_fov_deg"]))/2
@@ -157,6 +162,29 @@ class DemoSearch:
                     peak_xy=self.xy[order[0]].tolist(),
                     policy="reachable_known_floor_conditional")
 
+    def _resolve_walking_start(self, requested):
+        """Resolve small clearance-only error; camera pose is never changed."""
+        requested=np.asarray(requested,float)
+        idx=self.voxels.index([*requested,.2])
+        if idx is None or self.clear[idx[:2]] or not len(self.xy):
+            return requested,0.
+        z0=int(np.floor((.12-self.voxels.origin[2])/self.r))
+        z1=int(np.floor((.45-self.voxels.origin[2])/self.r))
+        free=(self.voxels.state[:,:,z0:z1+1]==1).all(axis=2)
+        if not free[idx[:2]]:
+            return requested,0.
+        distances=np.linalg.norm(self.xy-requested,axis=1)
+        i=int(np.argmin(distances))
+        gap=float(distances[i])
+        if gap>START_RESOLVE_M:
+            return requested,0.
+        resolved=self.xy[i]
+        points=requested+(resolved-requested)*np.linspace(0,1,max(2,int(np.ceil(gap/(self.r*.25)))+1))[:,None]
+        indices=np.floor((points-self.origin)/self.r).astype(np.intp)
+        if not free[tuple(indices.T)].all():
+            return requested,0.
+        return resolved,gap
+
     def _routes(self, robot_xy, yaw):
         key = (tuple(robot_xy),float(yaw))
         if key == self.pose_key:
@@ -166,6 +194,12 @@ class DemoSearch:
             speed_m_s=SPEED_M_S,turn_rad_s=TURN_RAD_S,arrival_budget_s=ARRIVAL_BUDGET_S,
             shared_clear_cells=int(self.clear.sum()))
         self.routes=[(np.asarray([self.camera_xyz[:2]],float),0.,0.,float(yaw))]
+        requested=np.asarray(robot_xy,float)
+        robot_xy,gap=self._resolve_walking_start(requested)
+        self.route_diagnostics.update(requested_walking_start_xy=requested.tolist(),
+            resolved_walking_start_xy=robot_xy.tolist(), start_resolution_offset_m=gap,
+            start_resolution_limit_m=START_RESOLVE_M,
+            start_resolution_policy="nearby_clear_margin_only" if gap else "unchanged")
         start3 = self.voxels.index([*robot_xy,.2])
         if start3 is None:
             self.route_diagnostics["reason"]="walking start outside map"
@@ -195,6 +229,8 @@ class DemoSearch:
             raw = [robot_xy]+[self.origin+(np.asarray(q)+.5)*self.r for q in _path(prev,start,c)[1:]]
             route = compress_route(raw)
             length, transit, heading = route_cost(route,yaw)
+            # Offset is an operator pickup/reposition, not part of the clear route.
+            transit += gap/SPEED_M_S
             if transit <= ARRIVAL_BUDGET_S:
                 routes[c] = (route,length,transit,heading)
         # Rotation originates at the physical camera, not the walking start.
@@ -217,37 +253,53 @@ class DemoSearch:
         idx = np.searchsorted(np.cumsum(p),(np.arange(SAMPLES)+.5)/SAMPLES)
         return self.xy[np.minimum(idx,len(p)-1)]
 
-    def _visibility(self, position, yaw, targets, *, diagnostics=False):
-        camera = np.r_[position,self.camera_xyz[2]]
-        delta = targets-camera[:2]
-        horizontal = np.linalg.norm(delta,axis=1)
-        dz = self.visibility_height-camera[2]
-        angles = np.arctan2(delta[:,1],delta[:,0])
-        in_range = (horizontal>1e-6)&(np.hypot(horizontal,dz)<=7.)
-        in_horizontal = np.abs(wrap(angles-yaw))<=self.hfov
-        in_vertical = np.abs(np.arctan2(dz,horizontal)-self.pitch)<=self.vfov
-        eligible = in_range&in_horizontal&in_vertical
-        visible = np.zeros(len(targets),bool)
+    def _visibility(self, position, yaw, targets, *, diagnostics=False, sample_matrix=False):
+        """Expected visible body-height fraction, using existing angular FOV gates.
+
+        Every height ray uses the same quarter-voxel samples including both
+        endpoints. Unknown/out-of-map remain blocked. No detection probability
+        is implied. Keep batch size bounded independently of target count.
+        """
+        camera=np.r_[position,self.camera_xyz[2]]
+        delta=targets-camera[:2]
+        horizontal=np.linalg.norm(delta,axis=1)
+        heights=self.visibility_heights
+        dz=heights[None,:]-camera[2]
+        angles=np.arctan2(delta[:,1],delta[:,0])
+        in_range=(horizontal[:,None]>1e-6)&(np.hypot(horizontal[:,None],dz)<=7.)
+        in_horizontal=np.abs(wrap(angles-yaw))[:,None]<=self.hfov
+        in_vertical=np.abs(np.arctan2(dz,horizontal[:,None])-self.pitch)<=self.vfov
+        eligible=in_range&in_horizontal&in_vertical
+        visible=np.zeros(eligible.shape,bool)
         counts=Counter(out_of_range=int((~in_range).sum()),
             outside_horizontal_fov=int((in_range&~in_horizontal).sum()),
             outside_vertical_fov=int((in_range&in_horizontal&~in_vertical).sum()))
-        # Vectorized ray sampling, identical quarter-voxel policy to VoxelMap.visible.
-        for i in np.flatnonzero(eligible):
-            target=np.r_[targets[i],self.visibility_height]
-            n=max(1,int(np.ceil(np.linalg.norm(target-camera)/(self.r*.25))))
-            if n>20000:
+        ii,jj=np.nonzero(eligible)
+        shape=np.asarray(self.voxels.state.shape)
+        for offset in range(0,len(ii),32):
+            a,b=ii[offset:offset+32],jj[offset:offset+32]
+            endpoints=np.column_stack([targets[a],heights[b]])
+            diff=endpoints-camera
+            n=np.maximum(1,np.ceil(np.linalg.norm(diff,axis=1)/(self.r*.25)).astype(int))
+            if n.max()>20000:
                 raise ValueError("Ray exceeds bounded traversal budget")
-            ray=camera+(target-camera)*(np.arange(n+1,dtype=float)/n)[:,None]
-            idx=np.floor((ray-self.voxels.origin)/self.r).astype(np.intp)
-            inside=((idx>=0)&(idx<self.voxels.state.shape)).all(axis=1)
-            states=np.full(n+1,-1,dtype=np.int8)
-            states[inside]=self.voxels.state[tuple(idx[inside].T)]
-            failures=np.flatnonzero(states!=1)
-            visible[i]=len(failures)==0
+            steps=np.arange(n.max()+1)
+            t=np.minimum(steps[None,:]/n[:,None],1.)
+            points=camera+diff[:,None,:]*t[:,:,None]
+            idx=np.floor((points-self.voxels.origin)/self.r).astype(np.intp)
+            inside=((idx>=0)&(idx<shape)).all(axis=2)
+            safe=np.clip(idx,0,shape-1)
+            states=np.where(inside,self.voxels.state[safe[:,:,0],safe[:,:,1],safe[:,:,2]],-1)
+            clear=(states==1).all(axis=1)
+            visible[a,b]=clear
             if diagnostics:
-                kind="visible" if visible[i] else {-1:"ray_outside_map",0:"ray_unknown",2:"ray_occupied"}[int(states[failures[0]])]
-                counts[kind]+=1
-        return (visible,dict(counts)) if diagnostics else visible
+                counts["visible"]+=int(clear.sum())
+                first=np.argmax(states!=1,axis=1)
+                failure=states[np.arange(len(a)),first][~clear]
+                for value,key in [(-1,"ray_outside_map"),(0,"ray_unknown"),(2,"ray_occupied")]:
+                    counts[key]+=int((failure==value).sum())
+        result=visible if sample_matrix else visible.mean(axis=1)
+        return (result,dict(counts)) if diagnostics else result
 
     def plan(self, anchor, filter_, now_ns, robot_xy, yaw):
         routes = self._routes(robot_xy,yaw)
@@ -256,7 +308,8 @@ class DemoSearch:
             anchor=dict(self.anchor_diagnostics),current_sample_xy=initial.tolist(),
             sample_count=SAMPLES, target_speed_bound_m_s=TARGET_SPEED_M_S,
             camera_xy=self.camera_xyz[:2].tolist(),walking_start_xy=list(robot_xy),
-            visibility_height_m=self.visibility_height,
+            visibility_height_m=self.visibility_height, visibility_heights_m=self.visibility_heights.tolist(),
+            visibility_policy="equal_weight_body_height_samples",
             evaluated=[], rejected_arrival=0, rejected_no_samples=0, forecast_samples={})
         if len(initial)==0 or not routes:
             return [], None, "No supported target region or reachable camera pose"
@@ -294,7 +347,7 @@ class DemoSearch:
                 bucket=int(np.ceil(arrival*2))
                 if bucket not in sample_cache:
                     targets=self._sample(anchor,filter_,now_ns+int(bucket*.5*1e9))
-                    base,base_counts=self._visibility(self.camera_xyz[:2],yaw,targets,diagnostics=True) if len(targets) else (np.zeros(0,bool),{})
+                    base,base_counts=self._visibility(self.camera_xyz[:2],yaw,targets,diagnostics=True,sample_matrix=True) if len(targets) else (np.zeros((0,len(self.visibility_heights)),bool),{})
                     sample_cache[bucket]=(targets,base)
                     self.plan_diagnostics["forecast_samples"][str(bucket)]=dict(offset_s=bucket*.5,
                         xy=targets.tolist(),baseline_ray_counts=base_counts)
@@ -302,7 +355,7 @@ class DemoSearch:
                 if len(targets)==0:
                     self.plan_diagnostics["rejected_no_samples"]+=1
                     continue
-                new,counts=self._visibility(position,h,targets,diagnostics=True)
+                new,counts=self._visibility(position,h,targets,diagnostics=True,sample_matrix=True)
                 visible=float(new.mean())
                 baseline=float(base.mean())
                 gain=visible-baseline
@@ -312,7 +365,11 @@ class DemoSearch:
                     length_m=length,arrival_s=arrival,visible_fraction=visible,
                     recovery_proxy=visible,baseline_visible_fraction=baseline,
                     visibility_gain=gain,newly_visible_fraction=float((new&~base).mean()),
-                    score=score, action="rotate" if length<1e-6 else "translate")
+                    score=score, action="rotate" if length<1e-6 else "translate",
+                    visibility_policy="equal_weight_body_height_samples",
+                    visibility_heights_m=self.visibility_heights.tolist(),
+                    start_resolution_offset_m=self.route_diagnostics["start_resolution_offset_m"] if length>1e-6 else 0.,
+                    resolved_walking_start_xy=route[0].tolist())
                 self.plan_diagnostics["evaluated"].append(dict(candidate,
                     accepted=accepted, forecast_bucket=bucket, ray_counts=counts,
                     reason="positive_gain" if accepted else "insufficient_gain_or_travel_cost"))

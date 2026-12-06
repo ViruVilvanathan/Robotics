@@ -51,3 +51,45 @@ def test_shared_walkable_support_and_ray_diagnostics():
     assert visible[0]==vm.visible([.5,.5,1.],[1.,.5,1.2])
     assert not visible[1]
     assert counts["ray_occupied"]>=1
+
+
+def test_small_clearance_margin_resolution_does_not_move_camera():
+    state=np.ones((30,30,20),dtype=np.uint8)
+    vm=VoxelMap("m",np.zeros(3),.05,state,{})
+    camera={"T_WC":[[0,0,1,.5],[-1,0,0,.5],[0,-1,0,.25],[0,0,0,1]],
+            "horizontal_fov_deg":75,"vertical_fov_deg":55,"target_height_m":1.84}
+    search=DemoSearch(vm,camera)
+    # Select a free cell immediately adjacent to a traversable cell.
+    margin=next((np.asarray(c)+.5)*.05 for c in np.argwhere(~search.clear)
+                if min(np.linalg.norm(search.xy-(c+.5)*.05,axis=1))<=.05+1e-9)
+    resolved,gap=search._resolve_walking_start(margin)
+    assert 0<gap<=.10
+    assert search.clear[vm.index([*resolved,.2])[:2]]
+    routes=search._routes(margin,0)
+    assert np.allclose(routes[0][0][0],search.camera_xyz[:2])
+    assert any(r[1]>0 for r in routes)
+    assert all(np.allclose(r[0][0],resolved) for r in routes if r[1]>0)
+    idx=vm.index([*margin,.2])
+    vm.state[idx]=2
+    search=DemoSearch(vm,camera)
+    assert search._resolve_walking_start(margin)[1]==0
+
+
+def test_multilevel_visibility_matches_individual_rays():
+    state=np.ones((60,60,48),dtype=np.uint8)
+    state[25,:,0:20]=2
+    vm=VoxelMap("m",np.zeros(3),.05,state,{})
+    camera={"T_WC":[[0,0,1,.5],[-1,0,0,.5],[0,-1,0,.25],[0,0,0,1]],
+            "horizontal_fov_deg":90,"vertical_fov_deg":120,"target_height_m":1.84}
+    search=DemoSearch(vm,camera)
+    targets=np.array([[2.5,.5],[1.,.5],[2.5,1.]])
+    matrix,counts=search._visibility([.5,.5],0,targets,diagnostics=True,sample_matrix=True)
+    assert matrix.shape==(3,5)
+    assert sum(counts.values())==matrix.size
+    assert np.allclose(search._visibility([.5,.5],0,targets),matrix.mean(axis=1))
+    for i,target in enumerate(targets):
+        for j,height in enumerate(search.visibility_heights):
+            dx=target-search.camera_xyz[:2]
+            if abs(np.arctan2(height-.25,np.linalg.norm(dx)))<=search.vfov and abs(np.arctan2(dx[1],dx[0]))<=search.hfov:
+                assert matrix[i,j]==vm.visible(search.camera_xyz,[*target,height])
+    assert 0<matrix[0].mean()<1
