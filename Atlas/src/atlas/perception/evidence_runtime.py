@@ -164,7 +164,8 @@ class EvidenceSession:
                     idx=self.voxels.index([*m.xy,.20])
                     measurement["map_index"]=[int(v) for v in idx]
                     measurement["shared_walkable"]=bool(self.demo_search.clear[idx[:2]]) if self.demo_search is not None else None
-                    if self.belief is None:
+                    if self.belief is None or self.belief.gap_s>self.prediction_horizon_s or (stamp-self.belief.last_observation_ns)/1e9>self.prediction_horizon_s:
+                        # Reinitialize spatial velocity after a long absence; identity is still verified.
                         self.belief=self.filter.initialize(m)
                         accepted=True
                     else:
@@ -279,6 +280,11 @@ class EvidenceSession:
                     if out["search_region"] is None:
                         out["planning_reason"]="No consistent map-supported search region"
                         out["plan_time_ns"]=stamp
+                        self.last_plan_ns=None
+                    elif self.demo_search.missing_since_ns is None or stamp-self.demo_search.missing_since_ns<750_000_000:
+                        out["planning_reason"]="Confirming continuous identity loss"
+                        out["plan_time_ns"]=stamp
+                        self.last_plan_ns=None
                     out["debug"]["search_conditioning"]=dict(self.demo_search.distribution_diagnostics)
                 out["debug"]["anchor"]=self.demo_search.anchor_diagnostics
             elif self.estimated_demo:
@@ -300,7 +306,7 @@ class EvidenceSession:
                 plan_started=time.perf_counter_ns()
                 try:
                     out["candidates"],out["occluder"],out["planning_reason"] = self.demo_search.plan(
-                        self.last_observed,self.filter,age_now,self.robot_xy,self.robot_yaw)
+                        self.last_observed,self.filter,age_now,self.robot_xy,self.robot_yaw,max_arrival_s=remaining)
                 except ValueError as exc:
                     out["planning_reason"] = str(exc)
                 out["plan_time_ns"] = stamp

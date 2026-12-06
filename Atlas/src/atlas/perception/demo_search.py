@@ -6,10 +6,10 @@ The surveyed EvidenceSession and legacy planner are unchanged.
 from collections import Counter, deque
 import numpy as np
 from .planner import paths_from, _path, wrap, traversability, occluding_voxel
+from .search_belief import GridSearchBelief
 
 
 SHORT_S = 1.5
-SEARCH_DIFFUSION = .25  # m^2/s after constant-velocity horizon; provisional
 TARGET_SPEED_M_S = 2.0
 ARRIVAL_BUDGET_S = 6.
 SPEED_M_S = 1.2  # advisory walking-speed camera, not physical control
@@ -104,10 +104,14 @@ class DemoSearch:
         self.evidence_ns = None
         self.visibility_cache = np.full(len(self.xy),np.nan)
         self.distribution_diagnostics = {}
+        self.grid_belief=GridSearchBelief(self.floor,self.cells,self.r)
+        self.seed_mass=0.
 
     def reset_motion(self):
         self.motion_history.clear()
         self.missing_since_ns = self.evidence_ns = None
+        self.grid_belief.reset()
+        self.anchor_key=None
 
     def observe(self, belief):
         """Only accepted, identity-approved spatial posteriors contribute heading."""
@@ -121,39 +125,23 @@ class DemoSearch:
         """Consecutive fresh frames without an identity-approved observation."""
         if not missing:
             self.missing_since_ns = self.evidence_ns = None
+            self.grid_belief.reset()
             return
         if self.evidence_ns is None or stamp-self.evidence_ns>300_000_000:
             self.missing_since_ns=stamp
         self.evidence_ns=stamp
 
-    def _heading_prior(self, anchor, filter_, gap):
-        short=min(gap,SHORT_S)
-        projected=filter_.predict(anchor,anchor.time_ns+int(short*1e9))
-        base=anchor.P[:2,:2]
-        P=projected.P[:2,:2]+np.eye(2)*SEARCH_DIFFUSION*max(0.,gap-SHORT_S)
-        history=[v for ns,v in self.motion_history if 0<=anchor.time_ns-ns<=HEADING_WINDOW_S*1e9]
-        # No reliable heading for initialization, stationary targets or inconsistent motion.
-        if len(history)<3 or self.motion_history[-1][0]-self.motion_history[0][0]<250_000_000:
-            return projected.mean[:2],P,None,0.
-        velocities=np.asarray(history)
+    def _heading_estimate(self, anchor):
+        history=[(ns,v) for ns,v in self.motion_history if 0<=anchor.time_ns-ns<=HEADING_WINDOW_S*1e9]
+        if len(history)<3 or history[-1][0]-history[0][0]<250_000_000:
+            return np.zeros(2),0.
+        velocities=np.asarray([v for _,v in history])
         v=velocities.mean(axis=0)
         speed=float(np.linalg.norm(v))
         coherence=speed/max(1e-9,float(np.linalg.norm(velocities,axis=1).mean()))
         if speed<MIN_HEADING_SPEED or coherence<.55:
-            return projected.mean[:2],P,None,0.
-        direction=v/speed
-        confidence=min(1.,speed/.45)*coherence
-        # Preserve measurement uncertainty, suppress only added transverse growth.
-        # Confidence decays with time so a turn/reversal remains plausible.
-        strength=confidence*np.exp(-max(0.,gap-SHORT_S)/3.)
-        basis=np.column_stack((direction,[-direction[1],direction[0]]))
-        eig,vec=np.linalg.eigh((P-base+(P-base).T)/2)
-        increment=(vec*np.maximum(eig,0.))@vec.T
-        shrink=basis@np.diag([1.,np.sqrt(1.-.75*strength)])@basis.T
-        P=base+shrink@increment@shrink.T
-        travel=short+.5*min(max(0.,gap-SHORT_S),SHORT_S)
-        mean=anchor.mean[:2]+direction*min(speed,TARGET_SPEED_M_S)*travel
-        return mean,P,direction,float(strength)
+            return np.zeros(2),0.
+        return v,min(1.,speed/.45)*coherence
 
     def _detectability(self, reachable):
         """Conservative static visibility proxy, cached per assumed stationary camera.
@@ -170,8 +158,8 @@ class DemoSearch:
             matrix=self._visibility(self.camera_xyz[:2],self.camera_yaw,xy,sample_matrix=True)
             value=matrix.mean(axis=1)
             if matrix.shape[1]>=5:
-                # Clearly observable only with >=3 heights and >=2 upper-body samples.
-                clear=(matrix.sum(axis=1)>=3)&(matrix[:,-3:].sum(axis=1)>=2)
+                # A usable partial torso is enough; do not require full-body visibility.
+                clear=(matrix[:,1:].sum(axis=1)>=2)&(matrix[:,2:4].sum(axis=1)>=1)
                 if "K" in self.camera and "image_size" in self.camera:
                     K=np.asarray(self.camera["K"],float)
                     w,h=self.camera["image_size"]
@@ -184,7 +172,7 @@ class DemoSearch:
                     width_px=K[0,0]*float(self.camera.get("target_width_m",.45))/np.maximum(z,1e-9)
                     margin=(z>.2)&(uv[:,:,0]>w*.07)&(uv[:,:,0]<w*.93)&(uv[:,:,1]>h*.07)&(uv[:,:,1]<h*.93)&(width_px>=32)
                     reliable=matrix&margin
-                    clear &= (reliable.sum(axis=1)>=3)&(reliable[:,-3:].sum(axis=1)>=2)
+                    clear &= (reliable[:,1:].sum(axis=1)>=2)&(reliable[:,2:4].sum(axis=1)>=1)
                 # Values below 1 are ambiguous and only receive a soft penalty.
                 value=np.where(clear,1.,.7*value)
             else:
@@ -193,79 +181,73 @@ class DemoSearch:
         return np.nan_to_num(self.visibility_cache,nan=0.)
 
     def distribution(self, anchor, filter_, stamp):
-        """Conditional mass on known reachable floor, with explicit excluded mass.
-
-        Directional growth uses recent observed velocity. Sustained absence
-        discounts readily detectable cells. Neither model is calibrated.
-        """
+        """Recursive grid posterior; future queries never consume future misses."""
         self.distribution_diagnostics={}
-        if len(self.cells) == 0:
+        if not len(self.cells):
             return None
-        gap = max(0., (stamp-anchor.time_ns)/1e9)
-        mean,P,direction,strength=self._heading_prior(anchor,filter_,gap)
-        # Build reachability once per last accepted observation.
-        key = anchor.time_ns
-        if key != self.anchor_key:
-            distances = np.linalg.norm(self.xy-anchor.mean[:2], axis=1)
-            # Retain uncertainty about the estimated anchor; don't teleport across walls.
-            i = int(np.argmin(distances))
-            slack = max(.35, min(1., float(anchor.ellipse()[0][0])))
-            self.anchor_diagnostics = dict(anchor_xy=anchor.mean[:2].tolist(),
-                anchor_velocity_xy=anchor.mean[2:].tolist(), nearest_cell=self.cells[i].tolist(),
-                nearest_xy=self.xy[i].tolist(), snap_distance_m=float(distances[i]),
-                snap_limit_m=slack, shared_clear_cells=len(self.cells))
-            if distances[i] > slack:
-                self.distances = None
-                self.anchor_diagnostics["reason"]="anchor too far from shared walkable space"
-            else:
-                d, _ = paths_from(self.floor, tuple(self.cells[i]))
-                self.distances = np.array([d.get(tuple(c), np.inf)*self.r for c in self.cells])
+        key=anchor.time_ns
+        if key!=self.anchor_key:
+            delta=self.xy-anchor.mean[:2]
+            distances=np.linalg.norm(delta,axis=1)
+            i=int(np.argmin(distances))
+            slack=max(.35,min(1.,float(anchor.ellipse()[0][0])))
+            self.anchor_diagnostics=dict(anchor_xy=anchor.mean[:2].tolist(),
+                anchor_velocity_xy=anchor.mean[2:].tolist(),nearest_cell=self.cells[i].tolist(),
+                nearest_xy=self.xy[i].tolist(),snap_distance_m=float(distances[i]),
+                snap_limit_m=slack,shared_clear_cells=len(self.cells))
+            self.distances=None
+            if distances[i]<=slack:
+                d,_=paths_from(self.floor,tuple(self.cells[i]))
+                self.distances=np.array([d.get(tuple(c),np.inf)*self.r for c in self.cells])
                 self.anchor_diagnostics["connected_cells"]=len(d)
-            self.anchor_key = key
+            else:
+                self.anchor_diagnostics["reason"]="anchor too far from shared walkable space"
+            self.anchor_key=key
         if self.distances is None:
             return None
-        slack = max(.35, min(1., float(anchor.ellipse()[0][0])))
-        reachable = self.distances <= slack+TARGET_SPEED_M_S*gap
-        delta = self.xy-mean
-        inv = np.linalg.inv(P+np.eye(2)*1e-9)
-        density = np.exp(-.5*np.einsum("ni,ij,nj->n",delta,inv,delta))
-        density *= reachable
-        if direction is not None:
-            # Soft forward preference, never delete reverse hypotheses.
-            along=(self.xy-anchor.mean[:2])@direction
-            forward=.5+.5*np.tanh(along/max(.15,float(np.sqrt(direction@anchor.P[:2,:2]@direction))))
-            density*=1.-.70*strength*(1.-forward)
-        total = density.sum()
-        if total <= 1e-12:
-            return None
-        mass = min(1., float(total*self.r**2/(2*np.pi*np.sqrt(np.linalg.det(P+np.eye(2)*1e-9)))))
-        missing=0. if self.evidence_ns is None else (self.evidence_ns-self.missing_since_ns)/1e9
-        excluded=0.
-        removed=0.
+        slack=max(.35,min(1.,float(anchor.ellipse()[0][0])))
+        if self.grid_belief.key!=key:
+            P=anchor.P[:2,:2]+np.eye(2)*1e-9
+            delta=self.xy-anchor.mean[:2]
+            density=np.exp(-.5*np.einsum("ni,ij,nj->n",delta,np.linalg.inv(P),delta))
+            density*=self.distances<=slack
+            total=float(density.sum())
+            if total<=1e-12:return None
+            self.seed_mass=min(1.,total*self.r**2/(2*np.pi*np.sqrt(np.linalg.det(P))))
+            v,confidence=self._heading_estimate(anchor)
+            self.grid_belief.seed(key,density/total,v,confidence)
+        g=self.grid_belief
+        current_ns=self.evidence_ns
+        missing=0. if current_ns is None else (current_ns-self.missing_since_ns)/1e9
         negative=missing>=NEGATIVE_EVIDENCE_S
-        future=max(0.,(stamp-self.evidence_ns)/1e9) if self.evidence_ns is not None else 0.
-        if negative:
-            vis=self._detectability(reachable)
-            # Do not pretend we have future negative observations. The
-            # current visibility penalty fades over the arrival horizon.
-            # Only current, clearly observable cells are conditionally excluded.
-            memory=float(np.exp(-future/1.5))
-            weight=1.-memory*vis*.85
-            if future<=.05:
-                weight[vis>=1.]=0.
-                excluded=float(density[vis>=1.].sum()/total)
-            density*=weight
-            removed=1.-float(density.sum()/total)
-        self.distribution_diagnostics=dict(heading_xy=direction.tolist() if direction is not None else None,
-            heading_strength=strength,mean_xy=mean.tolist(),covariance_xy=P.tolist(),
+        if current_ns is None:
+            # Standalone/legacy queries are pure forecasts from the seed.
+            p=g.propagate(g.p,0,g.tick_at(stamp))
+            hidden_support=1.
+        else:
+            if stamp<current_ns:
+                raise ValueError("Search query predates current evidence")
+            reachable=self.distances<=slack+TARGET_SPEED_M_S*max(0.,(current_ns-key)/1e9)
+            vis=self._detectability(reachable) if negative else None
+            primary,hidden_support=g.current(current_ns,vis)
+            p=None if primary is None else g.forecast(primary,stamp)
+        speed=float(np.linalg.norm(g.velocity))
+        gap=max(0.,(stamp-key)/1e9)
+        self.distribution_diagnostics=dict(
+            heading_xy=(g.velocity/speed).tolist() if speed>0 else None,
+            heading_strength=float(g.confidence*np.exp(-gap/5.)),
+            mean_xy=(p@self.xy).tolist() if p is not None else None,
             missing_identity_s=missing,negative_evidence_active=negative,
-            clearly_visible_prior_fraction=excluded,negative_evidence_removed_fraction=removed,
+            clearly_visible_prior_fraction=float(1.-hidden_support),
+            negative_evidence_removed_fraction=g.last_removed,
             visibility_cache_cells=int(np.isfinite(self.visibility_cache).sum()),
-            future_offset_s=future)
-        remaining=density.sum()
-        if remaining<=max(1e-12,1e-6*total):
-            return None
-        return density/remaining, mass
+            future_offset_s=max(0.,(stamp-current_ns)/1e9) if current_ns is not None else 0.,
+            initial_prior_supported_mass=self.seed_mass,primary_posterior_mass=hidden_support,
+            search_model="recursive_cardinal_grid",step_s=g.dt)
+        if p is None:return None
+        total=float(p.sum())
+        if total<=1e-12:return None
+        return p/total,self.seed_mass
 
     def region(self, anchor, filter_, stamp):
         result = self.distribution(anchor, filter_, stamp)
@@ -287,7 +269,7 @@ class DemoSearch:
                     conditional_probability=float(p[order[:n]].sum()),
                     supported_prior_mass=mass, area_m2=n*self.r**2,
                     peak_xy=self.xy[order[0]].tolist(),
-                    policy="heading_visibility_conditioned",
+                    policy="recursive_heading_visibility_conditioned",
                     **self.distribution_diagnostics)
 
     def _resolve_walking_start(self, requested):
@@ -429,7 +411,14 @@ class DemoSearch:
         result=visible if sample_matrix else visible.mean(axis=1)
         return (result,dict(counts)) if diagnostics else result
 
-    def plan(self, anchor, filter_, now_ns, robot_xy, yaw):
+    @staticmethod
+    def _recovery_proxy(matrix):
+        fraction=matrix.mean(axis=1)
+        if matrix.shape[1]<5:return fraction
+        usable=(matrix[:,1:].sum(axis=1)>=2)&(matrix[:,2:4].sum(axis=1)>=1)
+        return .5*fraction+.5*usable
+
+    def plan(self, anchor, filter_, now_ns, robot_xy, yaw, max_arrival_s=ARRIVAL_BUDGET_S):
         routes = self._routes(robot_xy,yaw)
         # Match the current region at the actual evidence timestamp, even if
         # processing latency is greater than the current-frame tolerance.
@@ -441,7 +430,7 @@ class DemoSearch:
             sample_count=SAMPLES, target_speed_bound_m_s=TARGET_SPEED_M_S,
             camera_xy=self.camera_xyz[:2].tolist(),walking_start_xy=list(robot_xy),
             visibility_height_m=self.visibility_height, visibility_heights_m=self.visibility_heights.tolist(),
-            visibility_policy="equal_weight_body_height_samples",
+            visibility_policy="body_detectability_proxy",
             evaluated=[], rejected_arrival=0, rejected_no_samples=0, forecast_samples={})
         if len(initial)==0 or not routes:
             return [], None, "No supported target region or reachable camera pose"
@@ -471,7 +460,7 @@ class DemoSearch:
                 headings.append(float(yaw))
             for h in headings:
                 arrival=transit+abs(wrap(h-heading))/TURN_RAD_S
-                if arrival>ARRIVAL_BUDGET_S:
+                if arrival>min(ARRIVAL_BUDGET_S,max_arrival_s):
                     self.plan_diagnostics["rejected_arrival"]+=1
                     continue
                 # Shared future samples for baseline and candidate; round UP to a
@@ -488,8 +477,8 @@ class DemoSearch:
                     self.plan_diagnostics["rejected_no_samples"]+=1
                     continue
                 new,counts=self._visibility(position,h,targets,diagnostics=True,sample_matrix=True)
-                visible=float(new.mean())
-                baseline=float(base.mean())
+                visible=float(self._recovery_proxy(new).mean())
+                baseline=float(self._recovery_proxy(base).mean())
                 gain=visible-baseline
                 score=gain-.025*arrival
                 accepted=score>0 and gain>=1/SAMPLES
@@ -498,7 +487,7 @@ class DemoSearch:
                     recovery_proxy=visible,baseline_visible_fraction=baseline,
                     visibility_gain=gain,newly_visible_fraction=float((new&~base).mean()),
                     score=score, action="rotate" if length<1e-6 else "translate",
-                    visibility_policy="equal_weight_body_height_samples",
+                    visibility_policy="body_detectability_proxy",
                     visibility_heights_m=self.visibility_heights.tolist(),
                     start_resolution_offset_m=self.route_diagnostics["start_resolution_offset_m"] if length>1e-6 else 0.,
                     resolved_walking_start_xy=route[0].tolist())

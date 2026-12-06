@@ -109,9 +109,8 @@ def test_heading_conditioned_region_and_visibility_absence():
         anchor=Belief("t","s","m",ns,ns,[.7+i*.05,1.5,.5,0],np.diag([.02,.02,.08,.08]),i+3)
         search.observe(anchor)
     stamp=anchor.time_ns+1_000_000_000
-    mean,P,direction,strength=search._heading_prior(anchor,f,1.)
-    assert direction[0]>.99 and strength>0
-    assert mean[0]>anchor.mean[0] and P[0,0]>P[1,1]
+    velocity,strength=search._heading_estimate(anchor)
+    assert velocity[0]>.49 and strength>0
     # Use deterministic mock visibility to isolate conditioning from ray geometry.
     clear=search.xy[:,1]<1.5
     search.visibility_cache[:]=clear.astype(float)
@@ -126,7 +125,7 @@ def test_heading_conditioned_region_and_visibility_absence():
     recovered,_=search.distribution(anchor,f,stamp)
     assert recovered[clear].sum()>0.
     search.reset_motion()
-    assert search._heading_prior(anchor,f,1.)[2] is None
+    assert search._heading_estimate(anchor)[1]==0.
 
 
 def test_no_hidden_support_is_not_invented():
@@ -139,3 +138,22 @@ def test_no_hidden_support_is_not_invented():
     for ns in range(1_100_000_000,2_000_000_001,100_000_000):
         search.evidence(ns,True)
     assert search.region(anchor,ConstantVelocity(),2_000_000_000) is None
+
+
+def test_recursive_grid_mass_conservation_and_no_wall_crossing():
+    from atlas.perception.search_belief import GridSearchBelief
+    f=np.ones((20,20),bool);f[10,:]=False
+    cells=np.argwhere(f);g=GridSearchBelief(f,cells,.1)
+    p=np.zeros(len(cells));p[np.flatnonzero(np.all(cells==[5,10],axis=1))[0]]=1.
+    g.seed(1,p,[.8,0],1.)
+    vis=(cells[:,0]<7).astype(float)
+    primary,support=g.current(1_000_000_001,vis)
+    assert np.isclose(primary.sum(),1.) and not primary[vis==1].any()
+    assert 0<support<=1
+    before=g.p.copy()
+    future=g.forecast(primary,30_000_000_001)
+    assert np.isclose(future.sum(),1.) and not future[cells[:,0]>10].any()
+    assert np.array_equal(before,g.p)
+    repeat,_=g.current(1_000_000_001,vis)
+    assert np.allclose(primary,repeat)
+    assert np.array_equal(before,g.p)
