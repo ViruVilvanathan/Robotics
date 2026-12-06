@@ -210,6 +210,13 @@ class EvidenceSession:
                     reason = "observed_proxy" if accepted else "innovation_rejected"
                 except ValueError as exc:
                     reason = str(exc)
+        if accepted and measurement is not None and measurement.get("method")=="bbox_width_proxy":
+            # Width/pose/model errors are correlated across consecutive frames.
+            # Prevent repeated observations from erasing their uncertainty.
+            from dataclasses import replace
+            from .demo_landmarks import spatial_covariance_floor
+            P=spatial_covariance_floor(self.belief.P,np.asarray(measurement["covariance"],float))
+            self.belief=replace(self.belief,P=P)
         if accepted:
             self.last_observed = self.belief
         elif self.belief is None:
