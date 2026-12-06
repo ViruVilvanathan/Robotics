@@ -108,3 +108,35 @@ def test_clipped_box():
     assert box[1]==0 and box[3]==720
     xy,cov,d=refine_width(loc,c,box,base,R,g)
     assert not d['refined'] and np.allclose(xy,base)
+
+
+def test_rotated_off_axis_and_distance():
+    # Different target size, camera height, yaw/roll, bearing, wall and distance.
+    g,loc,c=setup(height=1.6,focal=850,pitch=-.04,r=.08)
+    c['target_height_m']=1.95
+    c['distortion']=[-.06,.01,0.,0.,0.]
+    yaw=.18
+    roll=.13
+    Rz=np.array([[np.cos(yaw),-np.sin(yaw),0],[np.sin(yaw),np.cos(yaw),0],[0,0,1.]])
+    Rroll=np.array([[np.cos(roll),-np.sin(roll),0],[np.sin(roll),np.cos(roll),0],[0,0,1.]])
+    loc.T_WC[:3,:3]=Rz@loc.T_WC[:3,:3]@Rroll
+    loc.T_WC[:3,3]=[-.3,.65,1.6]
+    xx=g.origin[0]+(np.arange(g.state.shape[0])+.5)*g.resolution
+    yy=g.origin[1]+(np.arange(g.state.shape[1])+.5)*g.resolution
+    zz=g.origin[2]+(np.arange(g.state.shape[2])+.5)*g.resolution
+    g.state[np.ix_((xx>-.8)&(xx<.8),(yy>2.7)&(yy<3.0),zz<1.3)]=2
+    true=np.array([.25,4.5])
+    base=np.array([-.02,2.5])
+    R=np.diag([.36**2,1.3**2])
+    points=np.array([[*true,z] for z in np.linspace(.06*c['target_height_m'],c['target_height_m'],101)])
+    local=(points-loc.T_WC[:3,3])@loc.T_WC[:3,:3]
+    uv,_=cv2.projectPoints(local,np.zeros(3),np.zeros(3),loc.K,np.array(c['distortion']))
+    uv=uv.reshape(-1,2)
+    visible=_ray_states(g,loc.T_WC[:3,3],points)==1
+    u=uv[visible,0].mean()
+    v=uv[visible,1]
+    box=np.array([u-80,max(0,v.min()),u+80,min(720,v.max())])
+    xy,cov,d=refine_width(loc,c,box,base,R,g)
+    assert d['refined'] and xy[1]>3.
+    assert np.linalg.norm(xy-true)<np.linalg.norm(base-true)
+    assert np.linalg.eigvalsh(cov-R).min()>=-1e-9
