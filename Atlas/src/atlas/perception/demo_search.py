@@ -23,6 +23,58 @@ HEADING_WINDOW_S = 1.
 MIN_HEADING_SPEED = .15
 NEGATIVE_EVIDENCE_S = .75
 MAX_NEW_VISIBILITY_CELLS = 4096
+FLANK_OFFSETS_M = (.45, .75)
+FLANK_DEPTHS_M = (-.45, 0., .45)
+FLANK_SNAP_M = .35
+MAX_FLANK_ROUTES = 12
+
+
+def flank_routes(hits, camera_xy, cells, origin, resolution, excluded, make_route):
+    """Bounded local proposals around first occupied ray hits, not object labels.
+
+    Use both sides of the weighted hit centre at three depths. Only reachable
+    cells supplied by the existing path search can be selected. The caller's
+    route constructor enforces the same transit budget as global candidates.
+    """
+    if not hits or not cells:
+        return []
+    indices = sorted(hits)
+    weights = np.asarray([hits[k] for k in indices], float)
+    center = np.average(origin+(np.asarray(indices)[:, :2]+.5)*resolution,
+                        axis=0, weights=weights)
+    forward = center-np.asarray(camera_xy)
+    norm = float(np.linalg.norm(forward))
+    if norm < resolution:
+        return []
+    forward /= norm
+    lateral = np.array([-forward[1], forward[0]])
+    ordered = sorted(c for c in cells if c not in excluded)
+    if not ordered:
+        return []
+    xy = origin+(np.asarray(ordered)+.5)*resolution
+    selected = []
+    used = set()
+    for depth in FLANK_DEPTHS_M:
+        for offset in FLANK_OFFSETS_M:
+            for side in (-1, 1):
+                goal = center+depth*forward+side*offset*lateral
+                distances = np.linalg.norm(xy-goal, axis=1)
+                # Try a bounded number of nearest cells when the best one has
+                # excessive turning cost or duplicates an already chosen route.
+                for i in np.argsort(distances, kind="stable")[:8]:
+                    if distances[i] > FLANK_SNAP_M:
+                        break
+                    cell = ordered[i]
+                    if cell in used:
+                        continue
+                    if side*((xy[i]-center)@lateral) < .20:
+                        continue
+                    route = make_route(cell)
+                    if route is not None:
+                        selected.append(route)
+                        used.add(cell)
+                        break
+    return selected[:MAX_FLANK_ROUTES]
 
 
 def compress_route(route):
@@ -89,6 +141,7 @@ class DemoSearch:
         self.distances = None
         self.pose_key = None
         self.routes = []
+        self._flank_context = None
         self.camera_xyz = np.asarray(camera["T_WC"], float)[:3,3]
         self.visibility_height = .815*float(camera["target_height_m"]) if "target_height_m" in camera else 1.2
         # Legacy unconfigured demos retain their single-height policy.
@@ -300,6 +353,7 @@ class DemoSearch:
         if key == self.pose_key:
             return self.routes
         self.pose_key, self.routes = key, []
+        self._flank_context = None
         self.route_diagnostics = dict(camera_xy=list(robot_xy),yaw_rad=float(yaw),
             speed_m_s=SPEED_M_S,turn_rad_s=TURN_RAD_S,arrival_budget_s=ARRIVAL_BUDGET_S,
             shared_clear_cells=int(self.clear.sum()))
@@ -331,8 +385,7 @@ class DemoSearch:
         if len(pool)>512:
             pool=distributed_cells(pool,start,self.r,512)
         # Compute full transit cost before selecting a spatially diverse subset.
-        routes = {}
-        for c in pool:
+        def make_route(c):
             # The segment to the first adjacent cell stays inside the union of
             # the clear start cell and that adjacent cell; avoid a spurious
             # turn to the current cell centre.
@@ -342,7 +395,14 @@ class DemoSearch:
             # Offset is an operator pickup/reposition, not part of the clear route.
             transit += gap/SPEED_M_S
             if transit <= ARRIVAL_BUDGET_S:
-                routes[c] = (route,length,transit,heading)
+                return route,length,transit,heading
+            return None
+
+        routes = {}
+        for c in pool:
+            candidate = make_route(c)
+            if candidate is not None:
+                routes[c] = candidate
         # Rotation originates at the physical camera, not the walking start.
         selected=distributed_cells(list(routes),start,self.r)
         if routes:
@@ -350,6 +410,7 @@ class DemoSearch:
             if near not in selected and len(selected)<MAX_VIEWS:
                 selected.append(near)
         self.routes.extend(routes[c] for c in selected)
+        self._flank_context = (reachable, set(selected), make_route)
         self.route_diagnostics.update(within_distance_budget=len(reachable),sampled_cells=len(pool),
             feasible_routes=len(routes),selected_routes=len(self.routes),
             max_selected_length_m=max(r[1] for r in self.routes))
@@ -448,9 +509,21 @@ class DemoSearch:
         if hits:
             key,count=hits.most_common(1)[0]
             blocker=dict(hit_data[key],sample_fraction=count/len(initial))
+        # Add a separate local budget; never displace global or rotation routes.
+        # Hit evidence is recomputed for each plan, not cached across losses.
+        local_routes = []
+        if hits and self._flank_context is not None:
+            reachable, excluded, make_route = self._flank_context
+            local_routes = flank_routes(hits,self.camera_xyz[:2],reachable,
+                                        self.origin,self.r,excluded,make_route)
+        self.plan_diagnostics["routes"].update(
+            global_routes=len(routes), occluder_routes=len(local_routes),
+            total_routes=len(routes)+len(local_routes))
         candidates = []
         sample_cache={}
-        for route,length,transit,heading in routes:
+        for route_index,(route,length,transit,heading) in enumerate(routes+local_routes):
+            source = "occluder_flank" if route_index>=len(routes) else (
+                "rotation" if length==0 else "global")
             position=route[-1]
             delta=initial.mean(axis=0)-position
             facing=float(np.arctan2(delta[1],delta[0]))
@@ -493,6 +566,7 @@ class DemoSearch:
                     resolved_walking_start_xy=route[0].tolist())
                 self.plan_diagnostics["evaluated"].append(dict(candidate,
                     accepted=accepted, forecast_bucket=bucket, ray_counts=counts,
+                    candidate_source=source,
                     reason="positive_gain" if accepted else "insufficient_gain_or_travel_cost"))
                 if accepted:
                     candidates.append(candidate)
