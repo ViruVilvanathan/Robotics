@@ -147,26 +147,52 @@ def test_planning_grid_exact_and_occluder_unknown_blocks_attribution():
 
 def test_estimated_late_bound_pose_uses_demo_not_legacy_planner(monkeypatch):
     pytest.importorskip("cv2")
-    base=runtime()
-    estimated="estimated_not_independently_validated"
-    scene=SimpleNamespace(meta=dict(schema="peekabot-external-scene/1",map_id="m",
-        metric_status=estimated,physical_safety_validated=False))
-    base.voxels.meta=dict(metric_status=estimated,demo_only=True,
-        physical_safety_validated=False,source_map_id="m")
-    camera=dict(base.camera,pose_kind="operator_assumed_stationary",metric_status=estimated,
-        physical_safety_validated=False,horizontal_fov_deg=75.,vertical_fov_deg=55.)
-    demo=EvidenceSession(scene,base.voxels,camera,estimated_demo=True)
+    base = runtime()
+    estimated = "estimated_not_independently_validated"
+    scene = SimpleNamespace(meta=dict(schema="peekabot-external-scene/1", map_id="m",
+        metric_status=estimated, physical_safety_validated=False))
+    # Match the real exported voxel dtype, not the float fixture.
+    base.voxels.state = base.voxels.state.astype(np.uint8)
+    base.voxels.meta = dict(metric_status=estimated, demo_only=True,
+        physical_safety_validated=False, source_map_id="m")
+    camera = dict(base.camera, pose_kind="operator_assumed_stationary",
+        metric_status=estimated, physical_safety_validated=False,
+        horizontal_fov_deg=90., vertical_fov_deg=90.,
+        T_WC=[[0,0,1,-1.5],[-1,0,0,0],[0,-1,0,1.],[0,0,0,1]])
+    demo = EvidenceSession(scene, base.voxels, camera, estimated_demo=True)
     assert demo.demo_search is None
-    def wrong_planner(*args,**kwargs):
+
+    def wrong_planner(*args, **kwargs):
         pytest.fail("Estimated runtime must not invoke surveyed planner")
-    monkeypatch.setattr("atlas.perception.evidence_runtime.plan",wrong_planner)
-    demo.robot_xy=[0.,0.]
-    obs=dict(identity_accepted=True,feet_proxy_enabled=True,
-        footpoint_kind="bbox_bottom_proxy",uv=[320,240])
-    first=demo.consume(event(1,1_000_000_000,obs))
+
+    monkeypatch.setattr("atlas.perception.evidence_runtime.plan", wrong_planner)
+    demo.robot_xy = [-1.5, 0.]
+    obs = dict(identity_accepted=True, feet_proxy_enabled=True,
+        footpoint_kind="bbox_bottom_proxy", uv=[320, 440])
+    first = demo.consume(event(1, 1_000_000_000, obs))
+    assert first["status"] == "OBSERVED"
     assert first["debug"]["search_initialized"]
-    later=demo.consume(event(2,1_200_000_000))
-    assert later["search_policy"]=="map_conditioned"
-    assert later["search_region"] is not None
-    assert later["plan_execution"]=="estimated_advisory"
+
+    # Continuous missing frames must exceed the 750 ms identity-loss gate.
+    # The real search and visibility path is exercised, not mocked.
+    for frame in range(2, 7):
+        later = demo.consume(event(frame, 1_000_000_000 + (frame-1)*200_000_000))
+        assert later["status"] == "PREDICTED"
+        assert later["belief"]["observations"] == 1
+        assert later["search_policy"] == "map_conditioned"
+        assert later["search_region"] is not None
+        if frame < 6:
+            assert later["planning_reason"] == "Confirming continuous identity loss"
+            assert not later["candidates"]
+
+    assert later["plan_execution"] == "estimated_advisory"
     assert "planning_diagnostics" in later
+    assert "planning_reason" in later
+    assert np.isfinite(demo.demo_search.visibility_cache).any()
+
+    reacquired = demo.consume(event(7, 2_200_000_000, obs))
+    assert reacquired["status"] == "OBSERVED"
+    assert reacquired["measurement_accepted"]
+    assert reacquired["belief"]["observations"] == 2
+    assert demo.demo_search.missing_since_ns is None
+    assert not reacquired["candidates"]

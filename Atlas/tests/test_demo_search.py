@@ -224,3 +224,33 @@ def test_flank_addition_preserves_baseline_and_fov_recovery(monkeypatch):
     after,blocker,diag,_=run(open_map,[.65,2.5],real)
     assert blocker is None and diag["routes"]["occluder_routes"]==0
     assert before==after and after and after[0]["action"]=="rotate"
+
+
+def test_uint8_visibility_preserves_outside_map_diagnostics_across_batches():
+    state = np.ones((30, 30, 20), dtype=np.uint8)
+    state[15, 10, :] = 2
+    state[15, 20, :] = 0
+    vm = VoxelMap("m", np.zeros(3), .1, state, {})
+    camera = {
+        "T_WC": [[0, 0, 1, .55], [-1, 0, 0, 1.55],
+                 [0, -1, 0, 1.2], [0, 0, 0, 1]],
+        "horizontal_fov_deg": 120, "vertical_fov_deg": 90,
+    }
+    search = DemoSearch(vm, camera)
+    # Free, occupied, unknown, upper X boundary, lower Y boundary.
+    targets = np.tile([[1.55, 1.55], [1.55, 1.05], [1.55, 2.05],
+                       [3.55, 1.55], [2.55, -.25]], (9, 1))
+    expected = np.tile([True, False, False, False, False], 9)
+    before = vm.state.copy()
+    matrix, counts = search._visibility(
+        [.55, 1.55], 0, targets, diagnostics=True, sample_matrix=True)
+    assert matrix.shape == (45, 1)  # exercises more than one 32-ray batch
+    assert np.array_equal(matrix[:, 0], expected)
+    assert counts["visible"] == 9
+    assert counts["ray_occupied"] == 9
+    assert counts["ray_unknown"] == 9
+    assert counts["ray_outside_map"] == 18
+    assert sum(counts.values()) == len(targets)
+    assert np.array_equal(search._visibility([.55, 1.55], 0, targets), expected)
+    assert vm.state.dtype == np.uint8
+    assert np.array_equal(vm.state, before)

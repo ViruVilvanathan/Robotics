@@ -460,7 +460,12 @@ class DemoSearch:
             idx=np.floor((points-self.voxels.origin)/self.r).astype(np.intp)
             inside=((idx>=0)&(idx<shape)).all(axis=2)
             safe=np.clip(idx,0,shape-1)
-            states=np.where(inside,self.voxels.state[safe[:,:,0],safe[:,:,1],safe[:,:,2]],-1)
+            # The map stores uint8, but ray diagnostics also need the signed
+            # outside-map sentinel (-1). Cast before NumPy promotes the operands.
+            sampled_states = self.voxels.state[
+                safe[:, :, 0], safe[:, :, 1], safe[:, :, 2]
+            ].astype(np.int16)
+            states = np.where(inside, sampled_states, -1)
             clear=(states==1).all(axis=1)
             visible[a,b]=clear
             if diagnostics:
