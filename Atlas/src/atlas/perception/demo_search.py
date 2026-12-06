@@ -198,6 +198,7 @@ class DemoSearch:
         Directional growth uses recent observed velocity. Sustained absence
         discounts readily detectable cells. Neither model is calibrated.
         """
+        self.distribution_diagnostics={}
         if len(self.cells) == 0:
             return None
         gap = max(0., (stamp-anchor.time_ns)/1e9)
@@ -430,7 +431,10 @@ class DemoSearch:
 
     def plan(self, anchor, filter_, now_ns, robot_xy, yaw):
         routes = self._routes(robot_xy,yaw)
-        initial = self._sample(anchor,filter_,now_ns)
+        # Match the current region at the actual evidence timestamp, even if
+        # processing latency is greater than the current-frame tolerance.
+        initial_stamp=self.evidence_ns if self.evidence_ns is not None else now_ns
+        initial = self._sample(anchor,filter_,initial_stamp)
         search_diagnostics=dict(self.distribution_diagnostics)
         self.plan_diagnostics=dict(routes=dict(self.route_diagnostics),
             anchor=dict(self.anchor_diagnostics),search_conditioning=search_diagnostics,current_sample_xy=initial.tolist(),
