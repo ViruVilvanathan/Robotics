@@ -129,6 +129,156 @@ def _keypoint_measurement(loc, obs, camera, uid, now_ns, max_age_s, voxels):
     return m,dict(item,uv=item["raw_uv"],method=item["kind"]),diag
 
 
+def _ray_states(voxels, camera_xyz, endpoints):
+    """Return 1 clear, 2 blocked by known occupancy, 0 indeterminate."""
+    states = np.zeros(len(endpoints), dtype=np.uint8)
+    shape = np.asarray(voxels.state.shape)
+    for start in range(0, len(endpoints), 24):
+        delta = endpoints[start:start+24] - camera_xyz
+        n = np.maximum(1, np.ceil(np.linalg.norm(delta, axis=1) /
+                                  (voxels.resolution * .25)).astype(int))
+        if n.max() > 20000:
+            continue
+        t = np.minimum(np.arange(n.max()+1)[None, :] / n[:, None], 1.)
+        xyz = camera_xyz + delta[:, None, :] * t[:, :, None]
+        idx = np.floor((xyz - voxels.origin) / voxels.resolution).astype(np.intp)
+        inside = ((idx >= 0) & (idx < shape)).all(axis=2)
+        safe = np.clip(idx, 0, shape-1)
+        values = np.where(inside, voxels.state[tuple(safe.transpose(2,0,1))], 0)
+        states[start:start+len(delta)] = np.where((values == 2).any(axis=1), 2,
+                                                  np.where((values == 1).all(axis=1), 1, 0))
+    return states
+
+
+def refine_width(loc, camera, box, xy, R, voxels):
+    """Compare bounded candidate ground positions using projected visible extent.
+
+    Returns (xy, covariance, diagnostics). Width is the spatial prior, not a
+    second independent observation. No correction is made on ambiguous map
+    evidence; the filter is never given a smaller covariance by this function.
+    An upright target and approximate static map are assumptions, not truth.
+    """
+    xy, R, box = np.asarray(xy,float), np.asarray(R,float), np.asarray(box,float)
+    height = float(camera["target_height_m"])
+    w, h = camera["image_size"]
+    diag = dict(policy="visible_body_extent_v1", refined=False)
+    if not np.isfinite(height) or height <= 0:
+        return xy, R, dict(diag, reason="invalid_target_height")
+    # Prior-centered metric lattice, not room-specific offsets or pixel depths.
+    values, axes = np.linalg.eigh(R)
+    L = axes @ np.diag(np.sqrt(np.maximum(values, 1e-9)))
+    offsets = np.array([(a,b) for a in (-3,-1.5,0,1.5,3)
+                        for b in (-3,-1.5,0,1.5,3) if (a,b)!=(0,0)])
+    candidates = np.vstack((xy, xy+offsets@L.T))
+    # Image endpoint height hypotheses improve sampling under camera pitch/roll.
+    T = loc.T_WC
+    center = T[:3,3]
+    D = np.asarray(camera["distortion"],float)
+    for v,z in ((box[1],height),(box[3],0.)):
+        if 3 < v < h-3:
+            uv = cv2.undistortPoints(np.array([[(box[0]+box[2])/2,v]],float).reshape(1,1,2),
+                                      loc.K,D,P=loc.K).reshape(2)
+            ray = T[:3,:3] @ np.linalg.solve(loc.K,[*uv,1.])
+            if abs(ray[2]) > 1e-6:
+                depth = (z-center[2])/ray[2]
+                if .2 <= depth <= 7.:
+                    candidates = np.vstack((candidates,(center+depth*ray)[:2]))
+    delta = candidates-xy
+    # Heavy-tailed prior: apparent width is a weak, potentially biased cue.
+    prior = 2.*np.log1p(np.einsum('ni,ij,nj->n',delta,np.linalg.inv(R),delta)/4.)
+    # Upright centerline samples, excluding floor contact. This is deliberately
+    # a coarse silhouette proxy, not a body pose or segmentation model.
+    heights = height*np.linspace(.06,1.,13)
+    points = np.concatenate((np.repeat(candidates[:,None,:],len(heights),axis=1),
+                             np.broadcast_to(heights[None,:,None],(len(candidates),len(heights),1))),axis=2)
+    local = (points-center)@T[:3,:3]
+    uv,_ = cv2.projectPoints(local.reshape(-1,3),np.zeros(3),np.zeros(3),loc.K,D)
+    uv = uv.reshape(len(candidates),len(heights),2)
+    eligible = (local[:,:,2]>.2)&(local[:,:,2]<=7.) & np.isfinite(uv).all(axis=2)
+    # Evaluate rays only within the horizontal image; vertical clipping is
+    # accounted for by clipping the projected visible envelope to the image.
+    eligible &= (uv[:,:,0]>=0)&(uv[:,:,0]<w)
+    ray_state = np.zeros(eligible.shape,np.uint8)
+    ray_state[eligible] = _ray_states(voxels,center,points[eligible])
+    costs = np.full(len(candidates),np.nan)
+    visible_count = np.zeros(len(candidates),int)
+    for i, p in enumerate(candidates):
+        idx = voxels.index([*p,.20])
+        if idx is None or not eligible[i].any():
+            continue
+        # Unknown rays are not treated as blocked, and do not supply a score.
+        if (ray_state[i,eligible[i]]==0).any():
+            continue
+        if voxels.state[idx]==2:
+            costs[i] = 12.
+            continue
+        visible = eligible[i] & (ray_state[i]==1)
+        visible_count[i] = int(visible.sum())
+        if not visible.any():
+            costs[i] = 12.
+            continue
+        predicted = uv[i,visible,1]
+        lo, hi = float(predicted.min()), float(predicted.max())
+        if hi<0 or lo>h:
+            costs[i] = 12.
+            continue
+        lo,hi = max(0.,lo),min(float(h),hi)
+        # Scale-aware slack accounts for stature, detector edges, pose, and
+        # discretized visibility. Use a robust bounded cost, not a hard gate.
+        sigma = max(2*float(camera["pixel_sigma"]),.10*(box[3]-box[1]),1.)
+        # Pose and anthropometry are systematic; keep the evidence soft. A
+        # tolerance proportional to the *predicted* body size would reward
+        # spuriously near candidates with enormous projected bodies.
+        pose = np.asarray(camera.get("pose_cov", np.zeros((6,6))),float)
+        depth = float(np.median(local[i,visible,2]))
+        sigma = max(sigma, .5*float(loc.K[1,1])*np.hypot(
+            np.sqrt(max(0.,pose[2,2]))/depth,
+            np.sqrt(max(0.,pose[3,3],pose[4,4]))))
+        u = float(np.mean(uv[i,visible,0]))
+        sigma_u = max(sigma,.25*(box[2]-box[0]))
+        residual = np.array([(lo-box[1])/sigma,(hi-box[3])/sigma,
+                             (u-(box[0]+box[2])/2)/sigma_u])
+        costs[i] = min(12.,float(np.sum(np.log1p(residual**2))))
+    known = np.isfinite(costs)
+    diag.update(candidates=len(candidates),known_candidates=int(known.sum()),
+                fully_blocked_or_inconsistent_candidates=int((known & (visible_count==0)).sum()))
+    if not known[0]:
+        return xy,R,dict(diag,reason="baseline_visibility_indeterminate")
+    scores = np.where(known, prior+costs,np.inf)
+    best = int(np.argmin(scores))
+    diag.update(baseline_cost=float(costs[0]),best_cost=float(scores[best]),
+                best_visible_samples=int(visible_count[best]),
+                best_xy=candidates[best].tolist())
+    # A correction must materially outperform the prior, and must have actual
+    # visible body support. Approximate maps never force a depth assignment.
+    refined = bool(best!=0 and scores[0]-scores[best]>=.75 and visible_count[best]>=2)
+    chosen = candidates[best] if refined else xy
+    if not refined and costs[0]<1.:
+        return xy,R,dict(diag,reason="baseline_geometry_consistent")
+    # Preserve the input error floor and uncertainty about competing hypotheses.
+    # Weight unknown candidates by a neutral geometry cost rather than zero mass.
+    weights = np.exp(-prior-np.where(known,costs,costs[0]))
+    weights /= weights.sum()
+    d = candidates-chosen
+    spread = np.einsum('n,ni,nj->ij',weights,d,d)
+    cov = R+spread
+    return chosen,(cov+cov.T)/2,dict(diag,refined=refined,reason="geometry_supported" if refined else "no_decisive_geometry",
+        shift_m=float(np.linalg.norm(chosen-xy)))
+
+
+def spatial_covariance_floor(P, R):
+    """Preserve systematic XY uncertainty across correlated video frames.
+
+    Add only the positive eigenspace of the deficit; the PSD increment cannot
+    invalidate the full position/velocity covariance or erase cross terms.
+    """
+    P = np.array(P, float, copy=True)
+    deficit = np.asarray(R,float)-P[:2,:2]
+    eigen, axes = np.linalg.eigh((deficit+deficit.T)/2)
+    P[:2,:2] += (axes*np.maximum(eigen,0.))@axes.T
+    return (P+P.T)/2
+
+
 def _width_measurement(loc, obs, camera, uid, now_ns, max_age_s, voxels):
     """Cheap apparent-width range proxy; vertical clipping is allowed.
 
@@ -186,7 +336,13 @@ def _width_measurement(loc, obs, camera, uid, now_ns, max_age_s, voxels):
         item.update(covariance=R.tolist(),sigma_major_m=major)
         if major>2.:
             raise ValueError("Width projection too uncertain")
-        m=GroundMeasurement(loc.ref,uid,point[:2],R)
+        xy=point[:2]
+        if "target_height_m" in camera:
+            xy,R,geometry=refine_width(loc,camera,box,xy,R,voxels)
+            item.update(width_prior_xy=point[:2].tolist(),geometry_refinement=geometry,
+                        xy=xy.tolist(),covariance=R.tolist(),
+                        sigma_major_m=float(np.sqrt(np.linalg.eigvalsh(R)[-1])))
+        m=GroundMeasurement(loc.ref,uid,xy,R)
         return m,dict(item,uv=raw.tolist(),method=item["kind"]),diag
     except ValueError as exc:
         item["rejected"]=str(exc)
