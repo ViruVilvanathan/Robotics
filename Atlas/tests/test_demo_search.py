@@ -77,7 +77,8 @@ def test_small_clearance_margin_resolution_does_not_move_camera():
 
 def test_multilevel_visibility_matches_individual_rays():
     state=np.ones((60,60,48),dtype=np.uint8)
-    state[25,:,0:20]=2
+    # A 0.60 m wall intersects lower rays but not the two highest rays.
+    state[25,:,0:12]=2
     vm=VoxelMap("m",np.zeros(3),.05,state,{})
     camera={"T_WC":[[0,0,1,.5],[-1,0,0,.5],[0,-1,0,.25],[0,0,0,1]],
             "horizontal_fov_deg":90,"vertical_fov_deg":120,"target_height_m":1.84}
@@ -92,7 +93,11 @@ def test_multilevel_visibility_matches_individual_rays():
             dx=target-search.camera_xyz[:2]
             if abs(np.arctan2(height-.25,np.linalg.norm(dx)))<=search.vfov and abs(np.arctan2(dx[1],dx[0]))<=search.hfov:
                 assert matrix[i,j]==vm.visible(search.camera_xyz,[*target,height])
-    assert 0<matrix[0].mean()<1
+    assert matrix[0].tolist()==[False,False,False,True,True]
+    # The original 1.0 m wall blocks all five rays at this camera height.
+    state[25,:,0:20]=2
+    tall=DemoSearch(VoxelMap("m",np.zeros(3),.05,state,{}),camera)
+    assert not tall._visibility([.5,.5],0,targets,sample_matrix=True)[0].any()
 
 
 def test_heading_conditioned_region_and_visibility_absence():
