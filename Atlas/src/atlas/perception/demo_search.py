@@ -3,7 +3,7 @@
 This is a conditional heuristic, not a calibrated posterior or physical navigation.
 The surveyed EvidenceSession and legacy planner are unchanged.
 """
-from collections import Counter
+from collections import Counter, deque
 import numpy as np
 from .planner import paths_from, _path, wrap, traversability, occluding_voxel
 
@@ -19,6 +19,10 @@ MAX_VIEWS = 24
 SAMPLES = 32
 START_RESOLVE_M = .10  # small demo placement discrepancy; never bridge occupied/unknown
 BODY_HEIGHT_FRACTIONS = (.20,.40,.60,.80,.95)
+HEADING_WINDOW_S = 1.
+MIN_HEADING_SPEED = .15
+NEGATIVE_EVIDENCE_S = .75
+MAX_NEW_VISIBILITY_CELLS = 4096
 
 
 def compress_route(route):
@@ -94,20 +98,110 @@ class DemoSearch:
         self.pitch = float(np.arctan2(forward[2], np.linalg.norm(forward[:2])))
         self.hfov = np.deg2rad(float(camera["horizontal_fov_deg"]))/2
         self.vfov = np.deg2rad(float(camera["vertical_fov_deg"]))/2
+        self.camera_yaw = float(np.arctan2(forward[1],forward[0]))
+        self.motion_history = deque(maxlen=120)
+        self.missing_since_ns = None
+        self.evidence_ns = None
+        self.visibility_cache = np.full(len(self.xy),np.nan)
+        self.distribution_diagnostics = {}
+
+    def reset_motion(self):
+        self.motion_history.clear()
+        self.missing_since_ns = self.evidence_ns = None
+
+    def observe(self, belief):
+        """Only accepted, identity-approved spatial posteriors contribute heading."""
+        if self.motion_history and (belief.time_ns-self.motion_history[-1][0]>300_000_000):
+            self.motion_history.clear()
+        self.motion_history.append((belief.time_ns,belief.mean[2:].copy()))
+        while self.motion_history and belief.time_ns-self.motion_history[0][0]>HEADING_WINDOW_S*1e9:
+            self.motion_history.popleft()
+
+    def evidence(self, stamp, missing):
+        """Consecutive fresh frames without an identity-approved observation."""
+        if not missing:
+            self.missing_since_ns = self.evidence_ns = None
+            return
+        if self.evidence_ns is None or stamp-self.evidence_ns>300_000_000:
+            self.missing_since_ns=stamp
+        self.evidence_ns=stamp
+
+    def _heading_prior(self, anchor, filter_, gap):
+        short=min(gap,SHORT_S)
+        projected=filter_.predict(anchor,anchor.time_ns+int(short*1e9))
+        base=anchor.P[:2,:2]
+        P=projected.P[:2,:2]+np.eye(2)*SEARCH_DIFFUSION*max(0.,gap-SHORT_S)
+        history=[v for ns,v in self.motion_history if 0<=anchor.time_ns-ns<=HEADING_WINDOW_S*1e9]
+        # No reliable heading for initialization, stationary targets or inconsistent motion.
+        if len(history)<3 or self.motion_history[-1][0]-self.motion_history[0][0]<250_000_000:
+            return projected.mean[:2],P,None,0.
+        velocities=np.asarray(history)
+        v=velocities.mean(axis=0)
+        speed=float(np.linalg.norm(v))
+        coherence=speed/max(1e-9,float(np.linalg.norm(velocities,axis=1).mean()))
+        if speed<MIN_HEADING_SPEED or coherence<.55:
+            return projected.mean[:2],P,None,0.
+        direction=v/speed
+        confidence=min(1.,speed/.45)*coherence
+        # Preserve measurement uncertainty, suppress only added transverse growth.
+        # Confidence decays with time so a turn/reversal remains plausible.
+        strength=confidence*np.exp(-max(0.,gap-SHORT_S)/3.)
+        basis=np.column_stack((direction,[-direction[1],direction[0]]))
+        eig,vec=np.linalg.eigh((P-base+(P-base).T)/2)
+        increment=(vec*np.maximum(eig,0.))@vec.T
+        shrink=basis@np.diag([1.,np.sqrt(1.-.75*strength)])@basis.T
+        P=base+shrink@increment@shrink.T
+        travel=short+.5*min(max(0.,gap-SHORT_S),SHORT_S)
+        mean=anchor.mean[:2]+direction*min(speed,TARGET_SPEED_M_S)*travel
+        return mean,P,direction,float(strength)
+
+    def _detectability(self, reachable):
+        """Conservative static visibility proxy, cached per assumed stationary camera.
+
+        A clear ray alone is insufficient: require several body samples, including
+        upper-body samples, comfortably inside the image and a usable apparent size.
+        Unknown map cells and image edges are never evidence of target absence.
+        """
+        todo=np.flatnonzero(reachable & np.isnan(self.visibility_cache))
+        todo=todo[:MAX_NEW_VISIBILITY_CELLS]
+        for start in range(0,len(todo),256):
+            idx=todo[start:start+256]
+            xy=self.xy[idx]
+            matrix=self._visibility(self.camera_xyz[:2],self.camera_yaw,xy,sample_matrix=True)
+            value=matrix.mean(axis=1)
+            if matrix.shape[1]>=5:
+                # Clearly observable only with >=3 heights and >=2 upper-body samples.
+                clear=(matrix.sum(axis=1)>=3)&(matrix[:,-3:].sum(axis=1)>=2)
+                if "K" in self.camera and "image_size" in self.camera:
+                    K=np.asarray(self.camera["K"],float)
+                    w,h=self.camera["image_size"]
+                    points=np.concatenate((np.repeat(xy[:,None,:],len(self.visibility_heights),axis=1),
+                                           np.broadcast_to(self.visibility_heights[None,:,None],(len(xy),len(self.visibility_heights),1))),axis=2)
+                    R=np.asarray(self.camera["T_WC"],float)[:3,:3]
+                    local=(points-self.camera_xyz)@R
+                    z=local[:,:,2]
+                    uv=local@K.T/np.maximum(z[:,:,None],1e-9)
+                    width_px=K[0,0]*float(self.camera.get("target_width_m",.45))/np.maximum(z,1e-9)
+                    margin=(z>.2)&(uv[:,:,0]>w*.07)&(uv[:,:,0]<w*.93)&(uv[:,:,1]>h*.07)&(uv[:,:,1]<h*.93)&(width_px>=32)
+                    reliable=matrix&margin
+                    clear &= (reliable.sum(axis=1)>=3)&(reliable[:,-3:].sum(axis=1)>=2)
+                # Values below 1 are ambiguous and only receive a soft penalty.
+                value=np.where(clear,1.,.7*value)
+            else:
+                value=.7*value
+            self.visibility_cache[idx]=value
+        return np.nan_to_num(self.visibility_cache,nan=0.)
 
     def distribution(self, anchor, filter_, stamp):
         """Conditional mass on known reachable floor, with explicit excluded mass.
 
-        Short-term constant velocity, then a stationary-centred diffusion model.
-        Map registration and target ground truth are not independently validated.
+        Directional growth uses recent observed velocity. Sustained absence
+        discounts readily detectable cells. Neither model is calibrated.
         """
         if len(self.cells) == 0:
             return None
         gap = max(0., (stamp-anchor.time_ns)/1e9)
-        short = min(gap, SHORT_S)
-        projected = filter_.predict(anchor, anchor.time_ns+int(short*1e9))
-        mean = projected.mean[:2]
-        P = projected.P[:2,:2] + np.eye(2)*SEARCH_DIFFUSION*max(0.,gap-SHORT_S)
+        mean,P,direction,strength=self._heading_prior(anchor,filter_,gap)
         # Build reachability once per last accepted observation.
         key = anchor.time_ns
         if key != self.anchor_key:
@@ -135,11 +229,42 @@ class DemoSearch:
         inv = np.linalg.inv(P+np.eye(2)*1e-9)
         density = np.exp(-.5*np.einsum("ni,ij,nj->n",delta,inv,delta))
         density *= reachable
+        if direction is not None:
+            # Soft forward preference, never delete reverse hypotheses.
+            along=(self.xy-anchor.mean[:2])@direction
+            forward=.5+.5*np.tanh(along/max(.15,float(np.sqrt(direction@anchor.P[:2,:2]@direction))))
+            density*=1.-.70*strength*(1.-forward)
         total = density.sum()
         if total <= 1e-12:
             return None
         mass = min(1., float(total*self.r**2/(2*np.pi*np.sqrt(np.linalg.det(P+np.eye(2)*1e-9)))))
-        return density/total, mass
+        missing=0. if self.evidence_ns is None else (self.evidence_ns-self.missing_since_ns)/1e9
+        excluded=0.
+        removed=0.
+        negative=missing>=NEGATIVE_EVIDENCE_S
+        future=max(0.,(stamp-self.evidence_ns)/1e9) if self.evidence_ns is not None else 0.
+        if negative:
+            vis=self._detectability(reachable)
+            # Do not pretend we have future negative observations. The
+            # current visibility penalty fades over the arrival horizon.
+            # Only current, clearly observable cells are conditionally excluded.
+            memory=float(np.exp(-future/1.5))
+            weight=1.-memory*vis*.85
+            if future<=.05:
+                weight[vis>=1.]=0.
+                excluded=float(density[vis>=1.].sum()/total)
+            density*=weight
+            removed=1.-float(density.sum()/total)
+        self.distribution_diagnostics=dict(heading_xy=direction.tolist() if direction is not None else None,
+            heading_strength=strength,mean_xy=mean.tolist(),covariance_xy=P.tolist(),
+            missing_identity_s=missing,negative_evidence_active=negative,
+            clearly_visible_prior_fraction=excluded,negative_evidence_removed_fraction=removed,
+            visibility_cache_cells=int(np.isfinite(self.visibility_cache).sum()),
+            future_offset_s=future)
+        remaining=density.sum()
+        if remaining<=max(1e-12,1e-6*total):
+            return None
+        return density/remaining, mass
 
     def region(self, anchor, filter_, stamp):
         result = self.distribution(anchor, filter_, stamp)
@@ -147,6 +272,7 @@ class DemoSearch:
             return None
         p, mass = result
         order = np.argsort(-p, kind="stable")
+        order=order[p[order]>0]
         n = min(len(order), int(np.searchsorted(np.cumsum(p[order]), .95))+1)
         mask = np.zeros(self.floor.shape, bool)
         chosen = self.cells[order[:n]]
@@ -160,7 +286,8 @@ class DemoSearch:
                     conditional_probability=float(p[order[:n]].sum()),
                     supported_prior_mass=mass, area_m2=n*self.r**2,
                     peak_xy=self.xy[order[0]].tolist(),
-                    policy="reachable_known_floor_conditional")
+                    policy="heading_visibility_conditioned",
+                    **self.distribution_diagnostics)
 
     def _resolve_walking_start(self, requested):
         """Resolve small clearance-only error; camera pose is never changed."""
@@ -304,8 +431,9 @@ class DemoSearch:
     def plan(self, anchor, filter_, now_ns, robot_xy, yaw):
         routes = self._routes(robot_xy,yaw)
         initial = self._sample(anchor,filter_,now_ns)
+        search_diagnostics=dict(self.distribution_diagnostics)
         self.plan_diagnostics=dict(routes=dict(self.route_diagnostics),
-            anchor=dict(self.anchor_diagnostics),current_sample_xy=initial.tolist(),
+            anchor=dict(self.anchor_diagnostics),search_conditioning=search_diagnostics,current_sample_xy=initial.tolist(),
             sample_count=SAMPLES, target_speed_bound_m_s=TARGET_SPEED_M_S,
             camera_xy=self.camera_xyz[:2].tolist(),walking_start_xy=list(robot_xy),
             visibility_height_m=self.visibility_height, visibility_heights_m=self.visibility_heights.tolist(),

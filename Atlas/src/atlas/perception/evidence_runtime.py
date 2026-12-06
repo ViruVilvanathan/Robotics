@@ -134,6 +134,8 @@ class EvidenceSession:
             if self.belief.target_uid != uid or gap_s > self.max_gap_s:
                 self.belief = None
                 self.last_plan_ns = None
+                if self.demo_search is not None:
+                    self.demo_search.reset_motion()
         if p["stationary"]:
             self.pose_started = True
         elif self.pose_started:
@@ -211,6 +213,13 @@ class EvidenceSession:
             self.last_observed = self.belief
         elif self.belief is None:
             self.last_observed = None
+        if self.demo_search is not None:
+            if accepted:
+                self.demo_search.observe(self.belief)
+            missing=(uid is not None and reason=="no_identity_observation" and
+                     p["stationary"] and not self.pose_invalidated and
+                     0 <= (age_now-stamp)/1e9 <= self.max_age_s)
+            self.demo_search.evidence(stamp,missing)
         if self.belief is not None and self.belief.time_ns < stamp:
             self.belief = self.filter.predict(self.belief,stamp)
         out = dict(schema="atlas-belief/1",mode=self.mode,episode_id=episode,
@@ -258,7 +267,19 @@ class EvidenceSession:
                                        else "search_only")
             if self.estimated_demo and self.demo_search is not None and self.last_observed is not None:
                 out["search_policy"] = "map_conditioned"
-                out["search_region"] = self.demo_search.region(self.last_observed,self.filter,stamp)
+                # An identity-approved person with unusable geometry is not an
+                # occlusion. Do not draw a hidden-person region or plan a search.
+                if obs and obs.get("identity_accepted") is True:
+                    out["search_region"]=None
+                    out["planning_reason"]="Identity visible; spatial measurement rejected"
+                    out["plan_time_ns"]=stamp
+                    self.last_plan_ns=None
+                else:
+                    out["search_region"] = self.demo_search.region(self.last_observed,self.filter,stamp)
+                    if out["search_region"] is None:
+                        out["planning_reason"]="No consistent map-supported search region"
+                        out["plan_time_ns"]=stamp
+                    out["debug"]["search_conditioning"]=dict(self.demo_search.distribution_diagnostics)
                 out["debug"]["anchor"]=self.demo_search.anchor_diagnostics
             elif self.estimated_demo:
                 try:
@@ -267,7 +288,10 @@ class EvidenceSession:
                 except ValueError:
                     out["occluder"] = None
         if (self.robot_xy is not None and b.status=="PREDICTED" and
-                (not self.estimated_demo or b.gap_s>=.35) and
+                (not self.estimated_demo or (self.demo_search is not None and
+                 self.demo_search.missing_since_ns is not None and
+                 stamp-self.demo_search.missing_since_ns>=750_000_000 and
+                 out.get("search_region") is not None)) and
                 (self.last_plan_ns is None or stamp-self.last_plan_ns>=500_000_000)):
             self.last_plan_ns = stamp
             # Simulated pose only. Bound workload and remaining prediction horizon.

@@ -93,3 +93,49 @@ def test_multilevel_visibility_matches_individual_rays():
             if abs(np.arctan2(height-.25,np.linalg.norm(dx)))<=search.vfov and abs(np.arctan2(dx[1],dx[0]))<=search.hfov:
                 assert matrix[i,j]==vm.visible(search.camera_xyz,[*target,height])
     assert 0<matrix[0].mean()<1
+
+
+def test_heading_conditioned_region_and_visibility_absence():
+    state=np.ones((60,60,48),dtype=np.uint8)
+    state[25,18:42,:36]=2
+    vm=VoxelMap("m",np.zeros(3),.05,state,{})
+    cam={"T_WC":[[0,0,1,.5],[-1,0,0,1.5],[0,-1,0,.8],[0,0,0,1]],
+         "horizontal_fov_deg":90,"vertical_fov_deg":100,"target_height_m":1.65}
+    search=DemoSearch(vm,cam)
+    f=ConstantVelocity()
+    anchor=None
+    for i in range(6):
+        ns=1_000_000_000+i*100_000_000
+        anchor=Belief("t","s","m",ns,ns,[.7+i*.05,1.5,.5,0],np.diag([.02,.02,.08,.08]),i+3)
+        search.observe(anchor)
+    stamp=anchor.time_ns+1_000_000_000
+    mean,P,direction,strength=search._heading_prior(anchor,f,1.)
+    assert direction[0]>.99 and strength>0
+    assert mean[0]>anchor.mean[0] and P[0,0]>P[1,1]
+    # Use deterministic mock visibility to isolate conditioning from ray geometry.
+    clear=search.xy[:,1]<1.5
+    search.visibility_cache[:]=clear.astype(float)
+    for ns in range(anchor.time_ns+100_000_000,stamp+1,100_000_000):
+        search.evidence(ns,True)
+    p,_=search.distribution(anchor,f,stamp)
+    assert np.isclose(p.sum(),1.) and np.all(p[clear]==0.)
+    assert np.all(p[~clear]>=0.)
+    future,_=search.distribution(anchor,f,stamp+3_000_000_000)
+    assert future[clear].sum()>0.
+    search.evidence(stamp,False)
+    recovered,_=search.distribution(anchor,f,stamp)
+    assert recovered[clear].sum()>0.
+    search.reset_motion()
+    assert search._heading_prior(anchor,f,1.)[2] is None
+
+
+def test_no_hidden_support_is_not_invented():
+    vm=VoxelMap("m",np.zeros(3),.1,np.ones((30,30,30),np.uint8),{})
+    cam={"T_WC":[[0,0,1,.5],[-1,0,0,.5],[0,-1,0,.8],[0,0,0,1]],
+         "horizontal_fov_deg":90,"vertical_fov_deg":100,"target_height_m":1.65}
+    search=DemoSearch(vm,cam)
+    anchor=Belief("t","s","m",1_000_000_000,1_000_000_000,[1.,1.,0,0],np.diag([.1,.1,.1,.1]),5)
+    search.visibility_cache[:]=1.
+    for ns in range(1_100_000_000,2_000_000_001,100_000_000):
+        search.evidence(ns,True)
+    assert search.region(anchor,ConstantVelocity(),2_000_000_000) is None
