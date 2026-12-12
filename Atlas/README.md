@@ -2,6 +2,14 @@
 
 Atlas is a personal Python robotics platform exploring the connection between mission supervision, robot geometry, guidance and kinematic simulation.
 
+## Active perception — paired Peekabot demo
+
+The active-perception extension lives in the [frozen Atlas demo revision](https://github.com/ViruVilvanathan/Robotics/tree/051e587aaa36dfe42863b3924277936d04d201c7/Atlas), not the older `main` source shown below. It contains imported voxel geometry, ground-plane observations, Kalman belief, visibility queries and clearance-aware viewpoint planning. Peekabot provides identity-approved observations and the shared Studio interface.
+
+[Run the paired demo](../demos/peekabot-atlas/README.md) · [Case study](../case-studies/peekabot.md) · [Atlas perception source](https://github.com/ViruVilvanathan/Robotics/tree/051e587aaa36dfe42863b3924277936d04d201c7/Atlas/src/atlas/perception)
+
+The demonstration assumes estimated scene geometry and an operator-confirmed camera pose. Routes are advisory, and moving the camera invalidates the previous pose. No autonomous physical navigation is claimed.
+
 ## Architecture
 
 ![Atlas architecture](../portfolio-assets/atlas-architecture.svg)
@@ -74,6 +82,6 @@ Tests cover geometry, rotations, pose transforms, guidance and kinematics. No ne
 
 The next engineering milestone is to connect the mission and safety supervisor to the navigation loop, then add obstacle-aware motion, localization and hardware integration. ROS 2 deployment and physical robot operation have not been demonstrated in this source snapshot.
 
-[Peekabot](../case-studies/peekabot.md) is related recovery and planning work in a separate team project, not a verified end-to-end Atlas integration.
+[Peekabot](../case-studies/peekabot.md) is a collaborative project with a paired Atlas active-perception prototype on the linked demo revision; physical closed-loop validation remains separate.
 
 [Return to portfolio](../README.md)

@@ -1,58 +1,73 @@
-# Peekabot — Identity-aware target recovery under visual occlusion
+# Peekabot × Atlas — active perception and occlusion recovery
 
-**Fall 2026 · University of Pennsylvania · Computer Vision team project**
+**University of Pennsylvania · CIS 5810 team project (Peekabot) · Personal robotics platform (Atlas)**
 
-[Development branch and source](https://github.com/XinningHe/CIS5810-Peekabot/tree/feature/identity-motion-recovery) · [Return to portfolio](../README.md)
+[Run the paired demo](../demos/peekabot-atlas/README.md) · [Peekabot source](https://github.com/XinningHe/CIS5810-Peekabot/tree/f3fffe877aa86148a0c426c2322cc05d7e05aef0) · [Atlas spatial backend](https://github.com/ViruVilvanathan/Robotics/tree/051e587aaa36dfe42863b3924277936d04d201c7/Atlas) · [Evaluation and demo evidence](../demos/peekabot-atlas/EVALUATION.md)
 
-## Engineering problem
+## From passive tracking to active recovery
 
-A tracker can assign a new identifier to a person following occlusion. A selected-person tracking system therefore needs to distinguish short-term association from evidence that the same person has returned, decide when to stop trusting a track, and guide recovery when line of sight is lost.
-
-![Peekabot pipeline](../portfolio-assets/peekabot-pipeline.svg)
-
-The prototype integrates pretrained YOLO11, ByteTrack and OSNet with an identity-approved observation history, short-horizon prediction and recovery supervision. A supplied metric map and target position allow viewpoint selection and collision-checked A* route generation.
-
-## My engineering contributions
-
-- Recovery supervision and state-transition logic.
-- Line-of-sight viewpoint selection and known-map path planning.
-- Integration of perception evidence with the recovery controller and browser workflow.
-- Recovery evaluation design and system logging.
-
-The detection, association, identity and motion-prediction components are team work and use existing models/algorithms; these are not claims of independently training or inventing them.
-
-## Recovery behavior
+A tracker can preserve a numerical ID without establishing that a person is the original target. When visibility is lost, a passive camera must wait for the target to return. The integrated prototype explores a different response: retain identity-aware evidence, maintain an estimated spatial belief, and propose a reachable viewpoint from which the observer may regain visibility.
 
 ```mermaid
-flowchart TD
-    A[Selected target and current evidence] --> B{Identity confirmed?}
-    B -->|Yes| C[Track approved target]
-    B -->|No or uncertain| D[Hold / verify]
-    C -->|Target lost| D
-    D --> E{Recovery guidance feasible?}
-    E -->|Yes| F[Select visible viewpoint and A* route]
-    E -->|No| G[Declare no plan or loss]
-    F --> H[Operator follows guidance]
-    H --> A
+flowchart LR
+    subgraph Peekabot
+        C[RGB camera] --> D[YOLO + ByteTrack]
+        D --> I[OSNet identity verification]
+        I --> E[Fresh approved footpoint]
+    end
+    subgraph Atlas
+        E --> B[World-frame belief and covariance]
+        G[Imported estimated voxel scene] --> B
+        G --> V[Clearance and visibility queries]
+        B --> V
+        V --> R[Rank viewpoint and route candidates]
+    end
+    R --> U[Studio: advisory route]
+    U --> H[Operator moves camera]
+    H --> J[Confirm new pose and reacquire]
+    J --> C
 ```
 
-Conceptual recovery lifecycle, not a complete state-transition specification. The image predictor uses pixel coordinates and assumes a stationary camera; the planner uses supplied world coordinates. There is no validated image-to-world conversion between these systems.
+The last stage is operator-mediated: camera movement suspends spatial updates; the estimated workflow starts a fresh spatial belief after pose confirmation. This is not continuous localization or autonomous physical navigation.
+
+## Two systems, distinct responsibilities
+
+| Peekabot (team) | Atlas (personal) |
+| --- | --- |
+| Capture, detection, association, appearance verification and frame provenance | Estimated 3D scene, camera/world geometry and ground-plane measurement |
+| Target enrollment and identity gate | Timestamped Kalman belief and covariance |
+| Recovery supervision and Studio interaction | Voxel occupancy, free/occupied/unknown states, traversability and visibility |
+| Evidence export and trial recording | Candidate viewpoint scoring, clearance-aware route planning and bounded search |
+
+## Engineering evolution
+
+| Stage | What changed | Evidence / source |
+| --- | --- | --- |
+| 1. Identity-aware tracking | Separate association from identity; guarded target rebinding, explicit recovery state machine | [Identity/motion/recovery branch](https://github.com/XinningHe/CIS5810-Peekabot/tree/feature/identity-motion-recovery) |
+| 2. Motion estimation | Short-gap velocity fit, observed trails and short-horizon forecast; stationary-camera assumption | [Iteration 2](https://github.com/XinningHe/CIS5810-Peekabot/tree/feature/iteration2) |
+| 3. Metric geometry experiments | Optional monocular surface depth and measured-floor tools; kept separate from the planner | [Iteration 3](https://github.com/XinningHe/CIS5810-Peekabot/tree/feature/iteration3) |
+| 4. Atlas active perception | Estimated imported voxel scene, identity-gated ground-plane observations, world belief and visibility-based candidate ranking | [Integration branch](https://github.com/XinningHe/CIS5810-Peekabot/tree/integration/active-perception-stabilized) |
+| 5. Paired Studio demo | Single browser workspace, pinned Atlas submodule, setup profiles, manually executed recovery and trial-segment recording | [Frozen demo source](https://github.com/XinningHe/CIS5810-Peekabot/tree/f3fffe877aa86148a0c426c2322cc05d7e05aef0) |
+| Research extension | General-object tracking development branch; separate from the frozen person-demo claims | [Object branch](https://github.com/XinningHe/CIS5810-Peekabot/tree/228133b3ce2dc0c26fa1151b3abd6cd5deaf2dde) |
+
+These are capability milestones, not a claim that each improves measured accuracy.
+
+## My contributions
+
+I developed Atlas as a personal robotics platform and worked on Peekabot's recovery supervision, planning, perception-to-recovery integration, browser workflow and evaluation tooling. My contribution to the paired system includes integrating Atlas's spatial backend with the perception evidence contract and the operator-guided recovery workflow. Xinning He contributed the initial detector; Colin contributed the baseline tracker, target memory and image-motion predictor. Peekabot is a collaborative course project and uses pretrained third-party models.
+
+## Technical implementation
+
+- [Perception pipeline](https://github.com/XinningHe/CIS5810-Peekabot/blob/f3fffe877aa86148a0c426c2322cc05d7e05aef0/peekabot/web/pipeline.py), [identity verifier](https://github.com/XinningHe/CIS5810-Peekabot/blob/f3fffe877aa86148a0c426c2322cc05d7e05aef0/peekabot/identity/verifier.py), [evidence contract](https://github.com/XinningHe/CIS5810-Peekabot/blob/f3fffe877aa86148a0c426c2322cc05d7e05aef0/peekabot/recovery/atlas_evidence.py).
+- [Atlas geometry](https://github.com/ViruVilvanathan/Robotics/blob/051e587aaa36dfe42863b3924277936d04d201c7/Atlas/src/atlas/perception/geometry.py), [belief](https://github.com/ViruVilvanathan/Robotics/blob/051e587aaa36dfe42863b3924277936d04d201c7/Atlas/src/atlas/perception/belief.py), [occupancy grid](https://github.com/ViruVilvanathan/Robotics/blob/051e587aaa36dfe42863b3924277936d04d201c7/Atlas/src/atlas/perception/grid.py), [planner](https://github.com/ViruVilvanathan/Robotics/blob/051e587aaa36dfe42863b3924277936d04d201c7/Atlas/src/atlas/perception/planner.py), [evidence runtime](https://github.com/ViruVilvanathan/Robotics/blob/051e587aaa36dfe42863b3924277936d04d201c7/Atlas/src/atlas/perception/evidence_runtime.py).
+- [Studio](https://github.com/XinningHe/CIS5810-Peekabot/tree/f3fffe877aa86148a0c426c2322cc05d7e05aef0/peekabot/web/static/studio), [scene contract](https://github.com/XinningHe/CIS5810-Peekabot/blob/f3fffe877aa86148a0c426c2322cc05d7e05aef0/docs/recovery/PEEKABOT_STUDIO.md), [metrics toolkit](https://github.com/XinningHe/CIS5810-Peekabot/tree/f3fffe877aa86148a0c426c2322cc05d7e05aef0/peekabot_metrics_toolkit).
+
+The frozen demo uses a 1.5 s short trajectory and a bounded 30 s estimated search; these are configured horizons, not measured recovery times. Visibility utility is a proxy, not calibrated information gain. Unknown voxels are not treated as free. The scene, camera pose, scale, footpoint proxy and uncertainty remain estimates.
 
 ## Evidence
 
-| Evidence | Scope |
-| --- | --- |
-| 188 passing Python tests; one optional browser test skipped | Documented team project suite at midterm; software contracts and integration |
-| Simulated recovery and browser integration checks | Controlled synthetic inputs and map guidance |
-| Real camera smoke test | Acquisition/inference only; not a physical recovery benchmark |
-| Recording and evaluation tooling | Independent labels, synchronized evidence and forecast comparisons |
+The earlier public [Peekabot showcase](https://github.com/ViruVilvanathan/peekabot) contains an explicitly illustrative concept animation and earlier baseline architecture. The integrated source is now publicly readable. The current demo requires an imported scene and a local camera; it is not a hosted browser application.
 
-The project currently supports **operator-guided recovery**, not closed-loop physical robot navigation. Aggregate selected-person accuracy, generalized recovery rate, physical route completion and end-to-end latency require further evaluation.
+See the [evidence guide](../demos/peekabot-atlas/EVALUATION.md) for the distinction between source-reported engineering checks, real camera data, independently reviewed results and simulation. No new accuracy or physical navigation benchmark is claimed here.
 
-## Next evidence to add
-
-- A captioned screen recording showing enrollment, occlusion and recovery guidance.
-- Independently labeled recovery trials with correct-reacquisition rate and delay.
-- Forecast-error comparison against holding the last observed location.
-
-[Source and run instructions](https://github.com/XinningHe/CIS5810-Peekabot/blob/feature/identity-motion-recovery/README.md)
+[Back to portfolio](../README.md)
