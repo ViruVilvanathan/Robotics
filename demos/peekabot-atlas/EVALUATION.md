@@ -6,13 +6,15 @@
 
 | Claim | Acceptable evidence | Publication status |
 | --- | --- | --- |
-| Identity-aware tracking | Recorded target enrollment, distractor/loss and verified return | Record and independently review |
-| Active recovery | Real Studio recording, exported candidate/path and new-view identity outcome | Record and independently review |
+| Identity-aware tracking | Recorded target enrollment, distractor/loss and verified return | Presentation clips available; independent review remains separate |
+| Active recovery | Real Studio recording, exported candidate/path and new-view identity outcome | Proposal and independent target return recorded; executed route remains unverified |
 | Atlas planning | Actual planner output with scene and pose provenance | Source available; publish matching scene/trace when cleared |
 | Prediction improvement | Same-frame paired comparison against hold-last and previous policy | Reproduce from raw independently annotated trials |
 | Runtime | Hardware, model, resolution, capture FPS, processed FPS and latency definitions | Re-run frozen pair and export logs |
 | Software reliability | Both Python suites, cross-repo contract and UI checks | Run on the exact revisions; do not reuse old test totals as current |
 | Object extension | Branch-specific real object selection and reacquisition evidence | Separate experimental branch; not part of the pinned demo |
+
+[Recorded presentation media](media/README.md) is included in this repository, with a checksum manifest. Those edited clips are not a complete raw-data package.
 
 ## Historical measured findings — distinct cohorts
 

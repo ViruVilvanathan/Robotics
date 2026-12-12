@@ -1,0 +1,129 @@
+{
+  "schema": 1,
+  "source_decks": [
+    {
+      "id": "1ra8j9bHSHO_QkZo9PVbgEYp6eprepEXaLawHUoRJkLE",
+      "title": "Peekabot — CIS 5810 Final Demo"
+    },
+    {
+      "id": "14-9vPgc0ZIeaWwV69qcWVNkfDDARoyjis-DF77W2ZEc",
+      "title": "Demo"
+    }
+  ],
+  "clips": [
+    {
+      "file": "end-to-end.mp4",
+      "git_blob_sha1": "738273c2b634fae110004fd26448ebab51525601",
+      "sha256": "45df8973c38baa258d3f4ed9646ce261e8bc1d32aa6c2c170d6455d54b453163",
+      "size_bytes": 2383739,
+      "duration_seconds": 27.6,
+      "resolution": "1920×1080",
+      "title": "End-to-end Studio demonstration",
+      "scope": "Scene import, geometry inspection, assumed camera pose, enrollment, occlusion, candidate proposal and reacquisition; stationary camera, target returns independently. Some setup/tracking sections are sped up as labeled.",
+      "drive_file_id": "1lFc87EUyQ8d-iue3FtUnsJtG_HfLlHXy",
+      "source_slides": [
+        {
+          "presentation_id": "14-9vPgc0ZIeaWwV69qcWVNkfDDARoyjis-DF77W2ZEc",
+          "slide_number": 12
+        }
+      ]
+    },
+    {
+      "file": "distractor-annotated.mp4",
+      "git_blob_sha1": "2d0f617c4b40b5128d27a0b40df63146e552348a",
+      "sha256": "5197d914aedbb341698ee24b9f268c813d47354d509eff8b3b9a965c0f82d70d",
+      "size_bytes": 1228107,
+      "duration_seconds": 8,
+      "resolution": "1600×900",
+      "title": "Identity verification with a distractor",
+      "scope": "Annotated development sequence; appearance-score samples from logs; camera preview is asynchronous.",
+      "drive_file_id": "1sorKlEUR9nfj5iT5ty-vHNobZ5QrlRiv",
+      "source_slides": [
+        {
+          "presentation_id": "14-9vPgc0ZIeaWwV69qcWVNkfDDARoyjis-DF77W2ZEc",
+          "slide_number": 4
+        }
+      ]
+    },
+    {
+      "file": "fov-exit-return.mp4",
+      "git_blob_sha1": "e1ec13b45ca36ef31d6bc17464a0d0f847c73c8f",
+      "sha256": "299166fe03df6d1da13a895351b4fec62913faabad50cb685b4be421b397a2b7",
+      "size_bytes": 470995,
+      "duration_seconds": 5.5,
+      "resolution": "1280×720",
+      "title": "Field-of-view exit and return",
+      "scope": "Stationary-camera development excerpt, original speed; not physical route execution.",
+      "drive_file_id": "1_dHn16uKxduzqHw3zcvx9cXRrp8WO1uH",
+      "source_slides": [
+        {
+          "presentation_id": "1ra8j9bHSHO_QkZo9PVbgEYp6eprepEXaLawHUoRJkLE",
+          "slide_number": 6
+        },
+        {
+          "presentation_id": "14-9vPgc0ZIeaWwV69qcWVNkfDDARoyjis-DF77W2ZEc",
+          "slide_number": 6
+        }
+      ]
+    },
+    {
+      "file": "cross-environment.mp4",
+      "git_blob_sha1": "b195a320b76d5b98392f54bd10d42b6bb205de71",
+      "sha256": "5d3ac43e92b639a538548a0d478846e5072673427120045798bebbb005d69d68",
+      "size_bytes": 1946255,
+      "duration_seconds": 16.458333,
+      "resolution": "1280×720",
+      "title": "Tracking across reconstructed environments",
+      "scope": "Visible tracking in two additional reconstructed rooms; not a localization accuracy test.",
+      "drive_file_id": "11vGQHD-6X3F9UkH35f1ih9-Oqkucyzlk",
+      "source_slides": [
+        {
+          "presentation_id": "1ra8j9bHSHO_QkZo9PVbgEYp6eprepEXaLawHUoRJkLE",
+          "slide_number": 8
+        },
+        {
+          "presentation_id": "14-9vPgc0ZIeaWwV69qcWVNkfDDARoyjis-DF77W2ZEc",
+          "slide_number": 8
+        }
+      ]
+    },
+    {
+      "file": "viewpoint-proposal.mp4",
+      "git_blob_sha1": "6849400ad5eec62e75a2e081c49d1335fa1bb8ac",
+      "sha256": "95e548e2b9b638657f0247f49104d85f4f5c6f6a3c23beea444fdf2ae2cce252",
+      "size_bytes": 436455,
+      "duration_seconds": 5.875,
+      "resolution": "1280×720",
+      "title": "Viewpoint proposal under occlusion",
+      "scope": "Logged proposal, original-speed excerpt; target returns independently and the route is not executed.",
+      "drive_file_id": "1rr4xcEsFaX9JZiuMzrpBu9Fe5PG05lAr",
+      "source_slides": [
+        {
+          "presentation_id": "1ra8j9bHSHO_QkZo9PVbgEYp6eprepEXaLawHUoRJkLE",
+          "slide_number": 11
+        },
+        {
+          "presentation_id": "14-9vPgc0ZIeaWwV69qcWVNkfDDARoyjis-DF77W2ZEc",
+          "slide_number": 11
+        }
+      ]
+    },
+    {
+      "file": "distractor-original.mp4",
+      "git_blob_sha1": "88b933e41090427b2b673683c6641557b9d0c430",
+      "sha256": "39e9a9a24de978f809f0cb9386482d3cd24ab3ae72fe825a4f594f9c32dc9c9f",
+      "size_bytes": 635776,
+      "duration_seconds": 8,
+      "resolution": "1016×572",
+      "title": "Distractor test (original class cut)",
+      "scope": "Original unannotated class-deck excerpt; same sequence as the annotated cut, not an additional trial.",
+      "drive_file_id": "1PyRhUzrXw7tupI73ig-YhRS0W77QKG5x",
+      "source_slides": [
+        {
+          "presentation_id": "1ra8j9bHSHO_QkZo9PVbgEYp6eprepEXaLawHUoRJkLE",
+          "slide_number": 4
+        }
+      ]
+    }
+  ]
+}

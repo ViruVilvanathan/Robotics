@@ -4,6 +4,16 @@
 
 [Run the paired demo](../demos/peekabot-atlas/README.md) · [Peekabot source](https://github.com/XinningHe/CIS5810-Peekabot/tree/f3fffe877aa86148a0c426c2322cc05d7e05aef0) · [Atlas spatial backend](https://github.com/ViruVilvanathan/Robotics/tree/051e587aaa36dfe42863b3924277936d04d201c7/Atlas) · [Evaluation and demo evidence](../demos/peekabot-atlas/EVALUATION.md)
 
+## Watch the real system
+
+**[End-to-end Studio demonstration — 27.6 seconds](../demos/peekabot-atlas/media/end-to-end.mp4)**
+
+The original class-presentation edit shows scene import, geometry inspection, camera placement, target enrollment, occlusion, candidate generation and reacquisition. The camera remains stationary and the target returns independently; it does not show an executed route.
+
+[Identity with a distractor](../demos/peekabot-atlas/media/distractor-annotated.mp4) · [FOV exit and return](../demos/peekabot-atlas/media/fov-exit-return.mp4) · [Cross-environment tracking](../demos/peekabot-atlas/media/cross-environment.mp4) · [Viewpoint proposal](../demos/peekabot-atlas/media/viewpoint-proposal.mp4)
+
+[All recorded demos and provenance](../demos/peekabot-atlas/media/README.md)
+
 ## From passive tracking to active recovery
 
 A tracker can preserve a numerical ID without establishing that a person is the original target. When visibility is lost, a passive camera must wait for the target to return. The integrated prototype explores a different response: retain identity-aware evidence, maintain an estimated spatial belief, and propose a reachable viewpoint from which the observer may regain visibility.

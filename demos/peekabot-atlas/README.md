@@ -4,6 +4,12 @@
 
 [Project case study](../../case-studies/peekabot.md) · [Evaluation](EVALUATION.md) · [Upstream demo instructions](https://github.com/XinningHe/CIS5810-Peekabot/blob/f3fffe877aa86148a0c426c2322cc05d7e05aef0/README.md)
 
+## Watch first
+
+[Watch the 27.6 s end-to-end demo](media/end-to-end.mp4) · [All recorded clips](media/README.md) · [Local HTML video gallery](gallery.html)
+
+The actual presentation footage is included. Open `gallery.html` in a browser from your local clone to play the videos together; no Python environment is needed to watch. Live software reproduction remains a separate step.
+
 ## 1. Frozen source pair
 
 | Project | Revision |
@@ -86,6 +92,6 @@ For a real paired contract test, use the isolated common Python environment desc
 
 ## 6. Publish only verified assets
 
-Use a consenting participant and a scene that can be made public. Keep raw video and biometric reference crops private unless explicitly cleared. Put a captioned runtime screenshot and a short edited video in the portfolio only after recording them. Label simulated, rendered and recorded views distinctly. Keep the existing [concept animation](https://github.com/ViruVilvanathan/peekabot/blob/main/assets/peekabot-concept.gif) historical and explicitly illustrative.
+Use a consenting participant and a scene that can be made public. Keep raw video and biometric reference crops private unless explicitly cleared. The existing edited presentation videos are now included under media/; a fresh runtime screenshot or physical-recovery video should be added only after recording and review. Label simulated, rendered and recorded views distinctly. Keep the existing [concept animation](https://github.com/ViruVilvanathan/peekabot/blob/main/assets/peekabot-concept.gif) historical and explicitly illustrative.
 
 The code is publicly readable, but an explicit license was not located in the reviewed Peekabot demo or default branch. This portfolio links to the canonical source; it does not redistribute team code or model weights.

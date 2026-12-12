@@ -16,6 +16,8 @@ A modular Python platform with mission supervision, explicit state transitions, 
 
 Identity-aware tracking, estimated 3D spatial belief, obstacle-aware viewpoint selection and operator-guided reacquisition. Peekabot is a Penn team project; Atlas is my personal spatial robotics backend.
 
+**[Watch the 28-second recorded end-to-end demo](demos/peekabot-atlas/media/end-to-end.mp4)** · [All five demonstrations](demos/peekabot-atlas/media/README.md)
+
 [Run the actual paired demo](demos/peekabot-atlas/README.md) · [Technical case study](case-studies/peekabot.md) · [Source](https://github.com/XinningHe/CIS5810-Peekabot/tree/f3fffe877aa86148a0c426c2322cc05d7e05aef0) · [Evaluation](demos/peekabot-atlas/EVALUATION.md)
 
 ### [Machine learning and computer vision](SHOWCASE.md)
