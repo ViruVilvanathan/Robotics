@@ -68,6 +68,17 @@ The frozen demo uses a 1.5 s short trajectory and a bounded 30 s estimated searc
 
 The earlier public [Peekabot showcase](https://github.com/ViruVilvanathan/peekabot) contains an explicitly illustrative concept animation and earlier baseline architecture. The integrated source is now publicly readable. The current demo requires an imported scene and a local camera; it is not a hosted browser application.
 
+### Recorded class-demo findings (December 5–6, 2026)
+
+| Result | Interpretation |
+| --- | --- |
+| **3/3** final-version stationary-camera trials produced a viewpoint proposal; mean loss-to-publication **1.41 s** | Proposal generation, not executed recovery |
+| **4.04 s** longest logged MATCH-to-MATCH gap across three scripted stress scenarios | Same enrolled identity in system logs; not independent identity ground truth |
+| **253/269 (94.1%)** accepted projections in walkable space | Map consistency, not localization accuracy |
+| **143 px vs 96 px** mean return-center residual for constant-velocity vs hold-last (12 eligible gaps) | Prediction underperformed hold-last; next detected center is not independent ground truth |
+
+These results are reported from the final course presentation's recorded logs and speaker notes. They have not been recomputed in this portfolio update, are not a single pooled trial cohort, and are not claims of closed-loop recovery. The negative prediction result and earlier depth pilot are useful engineering findings, not omitted failures.
+
 See the [evidence guide](../demos/peekabot-atlas/EVALUATION.md) for the distinction between source-reported engineering checks, real camera data, independently reviewed results and simulation. No new accuracy or physical navigation benchmark is claimed here.
 
 [Back to portfolio](../README.md)

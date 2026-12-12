@@ -53,6 +53,20 @@ The Studio expects a data-only prepared scene ZIP (64 MiB maximum), containing `
 | 68–80 s | Reappearance and verified identity (or documented failure) | Recovery requires new evidence. |
 | 80–90 s | Source revisions, measured metrics if independently scored, credits | Reproducible source; separate estimated geometry from measured outcomes. |
 
+### Existing footage inventory — reuse rather than re-record where appropriate
+
+The final class-demo speaker notes identify these already recorded development sequences. Original capture and inference are asynchronous; do not present the existing cropped previews as exact-frame overlays.
+
+| Archive / segment | Candidate excerpt | Accurate caption |
+| --- | --- | --- |
+| 02-50-09, recording-0001 | 37.7–43.2 s | Stationary camera: field-of-view exit and return |
+| 02-12-16, recording-0001 | 37–45 s | Distractor sequence: same enrolled UID across track IDs 7, 16, 19; sampled appearance scores |
+| 03-02-45 | Logged MATCH frames 1547 and 1668 | Track ID 11→14, 4.039 s gap; return cosine 0.801 |
+| 02-57-18, recording-0001 | 39–44.8 s | Atlas proposes a route; target returns independently, route not executed |
+| 04:44:45 hallway trial | Logged planned route | Actual candidate output, not physical execution |
+
+Use the cleared original footage and log metadata for a short first portfolio cut. A new physically executed, consented recovery trial is required for the full end-to-end claim; the archived proposal-only clip does not establish that benefit.
+
 Create three additional short clips: (a) person-ID persistence with a distractor, (b) geometry/visibility planning in the 3D scene, (c) Atlas's independent navigation simulator. Capture general-object tracking only on its separate development branch after confirming its setup and data.
 
 ## 5. Validation commands
