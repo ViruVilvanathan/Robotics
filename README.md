@@ -12,11 +12,11 @@ Robotics graduate student at the University of Pennsylvania (GRASP), with three 
 
 A modular Python platform with mission supervision, explicit state transitions, pose transformations, go-to-goal control and planar kinematic simulation.
 
-### [Peekabot — identity-aware target recovery](case-studies/peekabot.md)
+### [Peekabot × Atlas — active perception and occlusion recovery](case-studies/peekabot.md)
 
-[![Peekabot perception and recovery pipeline](portfolio-assets/peekabot-pipeline.svg)](case-studies/peekabot.md)
+Identity-aware tracking, estimated 3D spatial belief, obstacle-aware viewpoint selection and operator-guided reacquisition. Peekabot is a Penn team project; Atlas is my personal spatial robotics backend.
 
-A Penn team project combining visual tracking, appearance verification, recovery supervision and obstacle-aware viewpoint planning. My focus: recovery supervision, planning, integration and evaluation.
+[Run the actual paired demo](demos/peekabot-atlas/README.md) · [Technical case study](case-studies/peekabot.md) · [Source](https://github.com/XinningHe/CIS5810-Peekabot/tree/f3fffe877aa86148a0c426c2322cc05d7e05aef0) · [Evaluation](demos/peekabot-atlas/EVALUATION.md)
 
 ### [Machine learning and computer vision](SHOWCASE.md)
 
